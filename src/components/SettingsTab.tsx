@@ -146,6 +146,32 @@ export function SettingsTab({
             onChange={(val) => void patchSetting({ auto_history_sync: val })}
           />
         </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label={t("settings.autoCheckIn")}
+            description={t("settings.autoCheckInDesc")}
+            checked={Boolean(settings.auto_checkin)}
+            onChange={(val) => void patchSetting({ auto_checkin: val })}
+          />
+        </PanelSectionRow>
+        {settings.auto_checkin && (
+          <PanelSectionRow>
+            <DropdownItem
+              label={t("settings.autoCheckInDelay")}
+              rgOptions={[
+                { data: 2, label: t("settings.minutes", { count: 2 }) },
+                { data: 5, label: t("settings.minutes", { count: 5 }) },
+                { data: 10, label: t("settings.minutes", { count: 10 }) },
+                { data: 15, label: t("settings.minutes", { count: 15 }) },
+                { data: 30, label: t("settings.minutes", { count: 30 }) },
+              ]}
+              selectedOption={settings.auto_checkin_delay_min || 5}
+              onChange={(opt) =>
+                void patchSetting({ auto_checkin_delay_min: Number(opt.data) })
+              }
+            />
+          </PanelSectionRow>
+        )}
       </PanelSection>
 
       <PanelSection title={t("settings.defaults")}>

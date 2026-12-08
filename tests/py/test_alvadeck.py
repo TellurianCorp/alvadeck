@@ -241,12 +241,19 @@ class TestAlvaDeckBackend(unittest.TestCase):
             self.assertEqual(plugin.client.api_base_url, API_BASE_URL)
             res = asyncio.run(
                 plugin.update_settings(
-                    {"api_base_url": "http://attacker.example", "default_visibility": "friends"}
+                    {
+                        "api_base_url": "http://attacker.example",
+                        "default_visibility": "friends",
+                        "auto_checkin": True,
+                        "auto_checkin_delay_min": 999,
+                    }
                 )
             )
             self.assertTrue(res["ok"])
             self.assertNotIn("api_base_url", res["data"])
             self.assertEqual(res["data"]["default_visibility"], "friends")
+            self.assertTrue(res["data"]["auto_checkin"])
+            self.assertEqual(res["data"]["auto_checkin_delay_min"], 60)
             self.assertEqual(plugin.client.api_base_url, "https://api.alvanista.com")
 
     def test_steam_scanner_and_path_traversal_containment(self) -> None:
@@ -503,7 +510,25 @@ class TestAlvaDeckBackend(unittest.TestCase):
                 tokens.save("tok_test_abc")
                 client = AlvanistaClient(settings, tokens, api_base_url=srv.base_url)
 
-                # 1. Multi-screenshot direct post creates a check-in with BOTH images grouped
+                # 1. Auto check-in creates once when no recent check-in exists, then deduplicates
+                auto1 = client.auto_checkin_game(
+                    game_id="game_hades",
+                    game_title="Hades",
+                    playtime_min=5,
+                )
+                self.assertTrue(auto1["created"])
+                auto2 = client.auto_checkin_game(
+                    game_id="game_hades",
+                    game_title="Hades",
+                    playtime_min=10,
+                )
+                self.assertFalse(auto2["created"])
+                self.assertEqual(auto2["reason"], "recent_checkin_exists")
+
+                # Reset mock check-in to test fresh check-in creation via screenshot batch
+                srv.last_checkin = None
+
+                # 2. Multi-screenshot direct post creates a check-in with BOTH images grouped
                 created = client.upload_screenshots_to_checkin(
                     file_paths=[str(img1), str(img2)],
                     caption="First batch",

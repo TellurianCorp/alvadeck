@@ -116,6 +116,19 @@ export const backend = {
     spoiler = false,
     gameTitle = "",
   ) => callBackend<unknown>("create_checkin", gameId, status, comment, playtimeMin, spoiler, gameTitle),
+  autoCheckInGame: (
+    gameId: string,
+    gameTitle = "",
+    gameCoverUrl = "",
+    playtimeMin = 0,
+  ) =>
+    callBackend<{ created: boolean; reason?: string; checkin_id?: string }>(
+      "auto_checkin_game",
+      gameId,
+      gameTitle,
+      gameCoverUrl,
+      playtimeMin,
+    ),
   createReview: (
     gameId: string,
     title: string,

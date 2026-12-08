@@ -19,6 +19,8 @@ DEFAULT_PC_PLATFORM_ID = 6
 DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_presence": True,
     "auto_history_sync": True,
+    "auto_checkin": False,
+    "auto_checkin_delay_min": 5,
     "default_visibility": "public",
     "default_screenshot_target": "gamelog",
     "share_gamelog_by_default": True,
@@ -84,6 +86,15 @@ class SettingsStore:
                 continue
             if key == "language" and val not in VALID_LANGUAGES:
                 continue
+            if key == "auto_checkin":
+                merged[key] = bool(val)
+                continue
+            if key == "auto_checkin_delay_min":
+                try:
+                    merged[key] = max(1, min(60, int(val)))
+                except (TypeError, ValueError):
+                    pass
+                continue
             if key == "custom_appid_map" and isinstance(val, dict):
                 merged[key] = {str(k): str(v) for k, v in val.items() if k and v}
                 continue
@@ -104,6 +115,13 @@ class SettingsStore:
             if key == "pc_platform_id":
                 try:
                     val = int(val)
+                except (TypeError, ValueError):
+                    continue
+            if key == "auto_checkin":
+                val = bool(val)
+            if key == "auto_checkin_delay_min":
+                try:
+                    val = max(1, min(60, int(val)))
                 except (TypeError, ValueError):
                     continue
             if key == "custom_appid_map" and isinstance(val, dict):

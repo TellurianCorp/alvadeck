@@ -17,6 +17,8 @@ export type HistoryStatus =
 export interface PluginSettings {
   auto_presence: boolean;
   auto_history_sync: boolean;
+  auto_checkin: boolean;
+  auto_checkin_delay_min: number;
   default_visibility: Visibility;
   default_screenshot_target: ScreenshotTarget;
   share_gamelog_by_default: boolean;

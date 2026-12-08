@@ -273,6 +273,21 @@ class Plugin:
             game_title=game_title,
         )
 
+    async def auto_checkin_game(
+        self,
+        game_id: str,
+        game_title: str = "",
+        game_cover_url: str = "",
+        playtime_min: int = 0,
+    ) -> dict[str, Any]:
+        return await self._run(
+            self.client.auto_checkin_game,
+            game_id=game_id,
+            game_title=game_title,
+            game_cover_url=game_cover_url,
+            playtime_min=playtime_min,
+        )
+
     async def create_review(
         self,
         game_id: str,

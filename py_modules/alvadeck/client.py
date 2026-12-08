@@ -764,6 +764,39 @@ class AlvanistaClient:
 
         return self._http().request_json("POST", "/api/v1/checkins", token=token, json_body=body)
 
+    def auto_checkin_game(
+        self,
+        *,
+        game_id: str,
+        game_title: str = "",
+        game_cover_url: str = "",
+        playtime_min: int = 0,
+        dedup_hours: int = 12,
+    ) -> dict[str, Any]:
+        """Create an automatic 'playing' check-in for a Steam Deck session if none exists in the last 12h."""
+        clean_game_id = game_id.strip()
+        if not clean_game_id:
+            return {"created": False, "reason": "missing_game_id"}
+
+        recent = self._get_recent_checkin(clean_game_id, max_age_hours=dedup_hours)
+        if recent is not None:
+            return {
+                "created": False,
+                "reason": "recent_checkin_exists",
+                "checkin_id": recent.get("id"),
+            }
+
+        created = self.create_checkin(
+            game_id=clean_game_id,
+            status="playing",
+            comment="",
+            playtime_min=max(0, int(playtime_min)),
+            spoiler=False,
+            game_title=game_title,
+            game_cover_url=game_cover_url,
+        )
+        return {"created": True, "checkin": created}
+
     def create_review(
         self,
         *,
