@@ -5,7 +5,7 @@ import pt from "../i18n/locales/pt.json";
 import zh from "../i18n/locales/zh.json";
 import { resolveLocale, translate } from "../i18n";
 import { AlvaDeckError, unwrapRpc } from "../api/errors";
-import { formatPlaytime, stripHtml, truncateText } from "./text";
+import { extractFirstImageUrl, formatPlaytime, stripHtml, truncateText } from "./text";
 
 describe("text utilities", () => {
   it("strips HTML and decodes basic entities", () => {
@@ -17,6 +17,13 @@ describe("text utilities", () => {
   it("truncates long strings with ellipsis", () => {
     expect(truncateText("short", 20)).toBe("short");
     expect(truncateText("abcdefghij", 6)).toBe("abcde…");
+  });
+
+  it("extracts the first HTTPS image URL from post HTML", () => {
+    expect(
+      extractFirstImageUrl('<p>Hello</p><p><img src="https://cdn.alvanista.com/a.webp" alt="" /></p>'),
+    ).toBe("https://cdn.alvanista.com/a.webp");
+    expect(extractFirstImageUrl('<img src="http://insecure.example/a.png">')).toBeNull();
   });
 
   it("formats playtime without inventing zero values", () => {

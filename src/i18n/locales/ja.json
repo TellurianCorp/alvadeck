@@ -106,6 +106,7 @@
   "social.notifications": "通知",
   "social.refresh": "更新",
   "social.emptyFeed": "最近の投稿はありません。",
+  "social.spoilerHidden": "ネタバレとしてマークされた投稿です。",
   "social.like": "いいね",
   "social.liked": "いいね済み",
   "social.onlineOnly": "オンラインのみ",
@@ -125,9 +126,6 @@
   "settings.defaultVisibility": "デフォルトの公開範囲",
   "settings.language": "言語",
   "settings.lang.auto": "自動",
-  "settings.advanced": "詳細",
-  "settings.apiUrl": "Alvanista API URL",
-  "settings.saveUrl": "URLを保存",
   "common.loading": "読み込み中…",
   "common.errorGeneric": "エラーが発生しました。もう一度お試しください。"
 }

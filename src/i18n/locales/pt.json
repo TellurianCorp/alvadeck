@@ -106,6 +106,7 @@
   "social.notifications": "Alertas",
   "social.refresh": "Atualizar",
   "social.emptyFeed": "Nenhum post recente no feed.",
+  "social.spoilerHidden": "Conteúdo marcado como spoiler.",
   "social.like": "Curtir",
   "social.liked": "Curtido",
   "social.onlineOnly": "Apenas online",
@@ -125,9 +126,6 @@
   "settings.defaultVisibility": "Visibilidade padrão",
   "settings.language": "Idioma",
   "settings.lang.auto": "Automático",
-  "settings.advanced": "Avançado",
-  "settings.apiUrl": "URL da API do Alvanista",
-  "settings.saveUrl": "Salvar URL",
   "common.loading": "Carregando…",
   "common.errorGeneric": "Algo deu errado. Tente novamente."
 }

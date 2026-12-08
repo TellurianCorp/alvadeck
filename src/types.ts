@@ -15,8 +15,6 @@ export type HistoryStatus =
   | "want_to_play";
 
 export interface PluginSettings {
-  api_base_url: string;
-  web_base_url: string;
   auto_presence: boolean;
   auto_history_sync: boolean;
   default_visibility: Visibility;
@@ -117,16 +115,34 @@ export interface HistoryStats {
 export interface TimelinePost {
   id?: string;
   post_id?: string;
+  actor_id?: string;
+  actor_username?: string;
+  actor_avatar_url?: string;
   user_id?: string;
   username?: string;
   author_username?: string;
   author_name?: string;
   avatar_url?: string;
   title?: string;
+  summary?: string;
   content?: string;
+  event_type?: string;
   post_type?: string;
   game_id?: string;
   game_title?: string;
+  game_cover_url?: string;
+  image_url?: string;
+  community_name?: string;
+  checkin_id?: string;
+  checkin_status?: string;
+  checkin_platform?: string;
+  checkin_playtime_min?: number;
+  review_scores?: {
+    overall?: number;
+  };
+  is_spoiler?: boolean;
+  is_nsfw?: boolean;
+  comment_count?: number;
   created_at?: string;
   liked?: boolean;
   likes_count?: number;

@@ -31,6 +31,12 @@ export function formatPlaytime(hours?: number, minutes?: number): string | null 
   return `${m}m`;
 }
 
+export function extractFirstImageUrl(raw: string | undefined | null): string | null {
+  if (!raw) return null;
+  const match = /<img[^>]+src=["'](https:\/\/[^"']+)["']/i.exec(raw);
+  return match ? match[1] : null;
+}
+
 export function formatShortDate(iso?: string | null): string {
   if (!iso) return "";
   const d = new Date(iso);

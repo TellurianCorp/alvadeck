@@ -4,7 +4,6 @@ import {
   DropdownItem,
   PanelSection,
   PanelSectionRow,
-  TextField,
   ToggleField,
 } from "@decky/ui";
 import { AlvaDeckError, backend } from "../api/rpc";
@@ -32,7 +31,6 @@ export function SettingsTab({
   onSettingsUpdated,
   onSignedOut,
 }: SettingsTabProps) {
-  const [apiUrl, setApiUrl] = useState<string>(settings.api_base_url);
   const [saving, setSaving] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string>("");
 
@@ -40,12 +38,8 @@ export function SettingsTab({
     setSaving(true);
     setErrorMsg("");
     try {
-      const prevApi = settings.api_base_url;
       const updated = await backend.updateSettings(patch);
       onSettingsUpdated(updated);
-      if (updated.api_base_url !== prevApi) {
-        await onSignedOut();
-      }
     } catch (err) {
       setErrorMsg(err instanceof AlvaDeckError ? err.message : t("common.errorGeneric"));
     } finally {
@@ -55,9 +49,12 @@ export function SettingsTab({
 
   const handleLogout = async () => {
     setSaving(true);
+    setErrorMsg("");
     try {
       await backend.logout();
       await onSignedOut();
+    } catch (err) {
+      setErrorMsg(err instanceof AlvaDeckError ? err.message : t("common.errorGeneric"));
     } finally {
       setSaving(false);
     }
@@ -83,6 +80,11 @@ export function SettingsTab({
                 <div style={{ fontSize: 11, color: alvaTheme.textMuted }}>{me.alva_id}</div>
               )}
             </div>
+          </PanelSectionRow>
+        )}
+        {errorMsg && (
+          <PanelSectionRow>
+            <div style={{ fontSize: 12, color: alvaTheme.danger }}>{errorMsg}</div>
           </PanelSectionRow>
         )}
         <PanelSectionRow>
@@ -155,30 +157,6 @@ export function SettingsTab({
             selectedOption={settings.language}
             onChange={(opt) => void patchSetting({ language: opt.data as LanguageSetting })}
           />
-        </PanelSectionRow>
-      </PanelSection>
-
-      <PanelSection title={t("settings.advanced")}>
-        {errorMsg && (
-          <PanelSectionRow>
-            <div style={{ fontSize: 12, color: alvaTheme.danger }}>{errorMsg}</div>
-          </PanelSectionRow>
-        )}
-        <PanelSectionRow>
-          <TextField
-            label={t("settings.apiUrl")}
-            value={apiUrl}
-            onChange={(e) => setApiUrl(e.target.value)}
-          />
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ButtonItem
-            layout="below"
-            disabled={saving}
-            onClick={() => void patchSetting({ api_base_url: apiUrl })}
-          >
-            {t("settings.saveUrl")}
-          </ButtonItem>
         </PanelSectionRow>
       </PanelSection>
     </>

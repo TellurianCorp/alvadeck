@@ -81,17 +81,7 @@ class Plugin:
         return await self._run(self.settings_store.load)
 
     async def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
-        def _apply() -> dict[str, Any]:
-            previous_api = self.settings_store.load().get("api_base_url")
-            updated = self.settings_store.update(patch)
-            # Never send an existing session token to a newly changed API host.
-            if updated.get("api_base_url") != previous_api:
-                self.token_store.clear()
-                self.save_device_store.clear()
-                self.client.invalidate_caches()
-            return updated
-
-        return await self._run(_apply)
+        return await self._run(self.settings_store.update, patch)
 
     async def set_appid_mapping(self, steam_appid: str, game_id: str) -> dict[str, Any]:
         return await self._run(self.settings_store.set_appid_mapping, steam_appid, game_id)

@@ -106,6 +106,7 @@
   "social.notifications": "Alerts",
   "social.refresh": "Refresh",
   "social.emptyFeed": "No recent posts in your feed.",
+  "social.spoilerHidden": "Content marked as spoiler.",
   "social.like": "Like",
   "social.liked": "Liked",
   "social.onlineOnly": "Online only",
@@ -125,9 +126,6 @@
   "settings.defaultVisibility": "Default visibility",
   "settings.language": "Language",
   "settings.lang.auto": "Auto",
-  "settings.advanced": "Advanced",
-  "settings.apiUrl": "Alvanista API URL",
-  "settings.saveUrl": "Save URL",
   "common.loading": "Loading…",
   "common.errorGeneric": "Something went wrong. Please try again."
 }

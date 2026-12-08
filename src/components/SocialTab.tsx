@@ -3,7 +3,13 @@ import { ButtonItem, Focusable, PanelSection, PanelSectionRow, ToggleField } fro
 import { AlvaDeckError, backend } from "../api/rpc";
 import { alvaTheme } from "../theme";
 import type { GamerItem, NotificationItem, TimelinePost } from "../types";
-import { formatShortDate, stripHtml, truncateText } from "../utils/text";
+import {
+  extractFirstImageUrl,
+  formatPlaytime,
+  formatShortDate,
+  stripHtml,
+  truncateText,
+} from "../utils/text";
 
 interface SocialTabProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -12,6 +18,8 @@ interface SocialTabProps {
 }
 
 type SocialSubTab = "feed" | "gamers" | "notifications";
+
+const KNOWN_CHECKIN_STATUSES = new Set(["playing", "played", "finished", "replaying", "dropped"]);
 
 export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProps) {
   const [subTab, setSubTab] = useState<SocialSubTab>("feed");
@@ -26,7 +34,7 @@ export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProp
     setLoading(true);
     setErrorMsg("");
     try {
-      const res = await backend.getHomeTimeline(1, 10);
+      const res = await backend.getHomeTimeline(1, 12);
       setPosts(res.items ?? []);
     } catch (err) {
       setErrorMsg(err instanceof AlvaDeckError ? err.message : t("common.errorGeneric"));
@@ -162,14 +170,31 @@ export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProp
 
           {posts.map((post, idx) => {
             const postId = post.post_id || post.id || String(idx);
-            const author = post.author_username || post.username || post.author_name || "Gamer";
-            const body = truncateText(stripHtml(post.content), 150);
+            const author =
+              post.actor_username ||
+              post.author_username ||
+              post.username ||
+              post.author_name ||
+              "Gamer";
+            const avatarUrl = post.actor_avatar_url || post.avatar_url || "";
+            const rawHtml = post.summary || post.content || "";
+            const body = truncateText(stripHtml(rawHtml), 180);
+            const postImage =
+              !post.is_spoiler && !post.is_nsfw
+                ? post.image_url || extractFirstImageUrl(rawHtml)
+                : null;
+            const checkInStatusLabel =
+              post.checkin_status && KNOWN_CHECKIN_STATUSES.has(post.checkin_status)
+                ? t(`now.status.${post.checkin_status}`)
+                : post.checkin_status || "";
+            const checkInPlaytime = formatPlaytime(0, post.checkin_playtime_min);
             const likeLabel =
               typeof post.likes_count === "number"
                 ? `${post.liked ? t("social.liked") : t("social.like")} (${post.likes_count})`
                 : post.liked
                   ? t("social.liked")
                   : t("social.like");
+
             return (
               <PanelSectionRow key={postId}>
                 <div
@@ -183,20 +208,137 @@ export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProp
                     gap: 6,
                   }}
                 >
-                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11 }}>
-                    <span style={{ fontWeight: 700, color: alvaTheme.brandLight }}>@{author}</span>
-                    <span style={{ color: alvaTheme.textMuted }}>{formatShortDate(post.created_at)}</span>
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 6,
+                      fontSize: 11,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                      {avatarUrl && (
+                        <img
+                          src={avatarUrl}
+                          alt=""
+                          style={{
+                            width: 18,
+                            height: 18,
+                            borderRadius: "50%",
+                            objectFit: "cover",
+                            flexShrink: 0,
+                          }}
+                        />
+                      )}
+                      <span
+                        style={{
+                          fontWeight: 700,
+                          color: alvaTheme.brandLight,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        @{author}
+                      </span>
+                    </div>
+                    <span style={{ color: alvaTheme.textMuted, flexShrink: 0 }}>
+                      {formatShortDate(post.created_at)}
+                    </span>
                   </div>
+
+                  {post.community_name && (
+                    <div style={{ fontSize: 10, color: alvaTheme.accent }}>
+                      @{post.community_name}
+                    </div>
+                  )}
+
+                  {post.game_title && (
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        background: alvaTheme.surface2,
+                        borderRadius: 6,
+                        padding: "6px 8px",
+                      }}
+                    >
+                      {post.game_cover_url && (
+                        <img
+                          src={post.game_cover_url}
+                          alt=""
+                          style={{
+                            width: 30,
+                            height: 40,
+                            borderRadius: 4,
+                            objectFit: "cover",
+                            flexShrink: 0,
+                          }}
+                        />
+                      )}
+                      <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+                        <div
+                          style={{
+                            fontSize: 12,
+                            fontWeight: 700,
+                            color: alvaTheme.text,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {post.game_title}
+                        </div>
+                        {(checkInStatusLabel || post.checkin_platform || checkInPlaytime) && (
+                          <div style={{ fontSize: 10, color: alvaTheme.emerald }}>
+                            {[checkInStatusLabel, post.checkin_platform, checkInPlaytime]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </div>
+                        )}
+                        {typeof post.review_scores?.overall === "number" && (
+                          <div style={{ fontSize: 10, color: alvaTheme.accent, fontWeight: 700 }}>
+                            ★ {post.review_scores.overall}/10
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
                   {post.title && (
                     <div style={{ fontSize: 13, fontWeight: 700, color: alvaTheme.text }}>
                       {post.title}
                     </div>
                   )}
-                  {body && (
-                    <div style={{ fontSize: 12, color: alvaTheme.textDim, lineHeight: 1.35 }}>
-                      {body}
+
+                  {post.is_spoiler ? (
+                    <div style={{ fontSize: 11, color: alvaTheme.accent, fontStyle: "italic" }}>
+                      {t("social.spoilerHidden")}
                     </div>
+                  ) : (
+                    <>
+                      {body && (
+                        <div style={{ fontSize: 12, color: alvaTheme.textDim, lineHeight: 1.35 }}>
+                          {body}
+                        </div>
+                      )}
+                      {postImage && (
+                        <img
+                          src={postImage}
+                          alt=""
+                          style={{
+                            width: "100%",
+                            maxHeight: 130,
+                            borderRadius: 6,
+                            objectFit: "cover",
+                          }}
+                        />
+                      )}
+                    </>
                   )}
+
                   <ButtonItem layout="below" onClick={() => void handleToggleLike(post)}>
                     {likeLabel}
                   </ButtonItem>

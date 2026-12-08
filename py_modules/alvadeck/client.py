@@ -23,7 +23,7 @@ from .cloud_saves import (
     is_retroarch_running,
     validate_retroarch_config_path,
 )
-from .config import SaveDeviceStore, SettingsStore, TokenStore
+from .config import API_BASE_URL, SaveDeviceStore, SettingsStore, TokenStore
 from .http_client import AlvaApiError, HttpClient
 from .steam import validate_screenshot_path
 
@@ -50,10 +50,12 @@ class AlvanistaClient:
         settings: SettingsStore,
         tokens: TokenStore,
         save_devices: SaveDeviceStore | None = None,
+        api_base_url: str = API_BASE_URL,
     ) -> None:
         self.settings = settings
         self.tokens = tokens
         self.save_devices = save_devices or SaveDeviceStore(settings.dir)
+        self.api_base_url = api_base_url.rstrip("/")
         self._identity_cache: dict[str, Any] | None = None
         self._synced_steam_map: dict[str, dict[str, Any]] | None = None
         self._appid_lookup_cache: dict[str, dict[str, Any] | None] = {}
@@ -62,7 +64,7 @@ class AlvanistaClient:
         cfg = self.settings.load()
         lang = cfg.get("language", "auto")
         locale = "en" if lang == "auto" else str(lang)
-        return HttpClient(base_url=str(cfg["api_base_url"]), locale=locale)
+        return HttpClient(base_url=self.api_base_url, locale=locale)
 
     def _require_token(self) -> str:
         token = self.tokens.load()
@@ -661,8 +663,7 @@ class AlvanistaClient:
         if not device_token:
             raise AlvaApiError(status=502, code="save_device_no_token", message="Server did not return a device token")
 
-        cfg = self.settings.load()
-        dav_url = f"{str(cfg['api_base_url']).rstrip('/')}/dav/"
+        dav_url = f"{self.api_base_url}/dav/"
         applied = apply_retroarch_cloud_sync(
             config_path=str(validated_path),
             dav_url=dav_url,
@@ -703,8 +704,7 @@ class AlvanistaClient:
         if not device_token:
             raise AlvaApiError(status=404, code="pair_code_invalid", message="Invalid or expired pairing code")
 
-        cfg = self.settings.load()
-        dav_url = f"{str(cfg['api_base_url']).rstrip('/')}/dav/"
+        dav_url = f"{self.api_base_url}/dav/"
         applied = apply_retroarch_cloud_sync(
             config_path=str(validated_path),
             dav_url=dav_url,

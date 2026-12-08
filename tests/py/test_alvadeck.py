@@ -23,7 +23,7 @@ from alvadeck.cloud_saves import (  # noqa: E402
     rewrite_retroarch_config,
     validate_retroarch_config_path,
 )
-from alvadeck.config import SettingsStore, TokenStore, validate_base_url  # noqa: E402
+from alvadeck.config import API_BASE_URL, SettingsStore, TokenStore  # noqa: E402
 from alvadeck.http_client import AlvaApiError  # noqa: E402
 from alvadeck.steam import (  # noqa: E402
     discover_installed_games,
@@ -184,26 +184,19 @@ class _MockAlvanistaServer:
 
 
 class TestAlvaDeckBackend(unittest.TestCase):
-    def test_settings_url_validation_and_token_invalidation(self) -> None:
-        self.assertEqual(validate_base_url("https://api.alvanista.com/", "https://x"), "https://api.alvanista.com")
-        self.assertEqual(validate_base_url("http://127.0.0.1:8080/", "https://x"), "http://127.0.0.1:8080")
-        with self.assertRaises(ValueError):
-            validate_base_url("http://evil.example.com", "https://api.alvanista.com")
-
+    def test_settings_ignores_unknown_and_api_url_keys(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             plugin = Plugin(settings_dir=tmp)
-            plugin.token_store.save("prod_secret_token")
-            self.assertEqual(plugin.token_store.load(), "prod_secret_token")
-
-            # Reject insecure remote HTTP URL without clearing token
-            bad = asyncio.run(plugin.update_settings({"api_base_url": "http://attacker.example"}))
-            self.assertFalse(bad["ok"])
-            self.assertEqual(plugin.token_store.load(), "prod_secret_token")
-
-            # Changing API host to another valid URL clears the saved token
-            ok = asyncio.run(plugin.update_settings({"api_base_url": "http://127.0.0.1:9999"}))
-            self.assertTrue(ok["ok"])
-            self.assertIsNone(plugin.token_store.load())
+            self.assertEqual(plugin.client.api_base_url, API_BASE_URL)
+            res = asyncio.run(
+                plugin.update_settings(
+                    {"api_base_url": "http://attacker.example", "default_visibility": "friends"}
+                )
+            )
+            self.assertTrue(res["ok"])
+            self.assertNotIn("api_base_url", res["data"])
+            self.assertEqual(res["data"]["default_visibility"], "friends")
+            self.assertEqual(plugin.client.api_base_url, "https://api.alvanista.com")
 
     def test_steam_scanner_and_path_traversal_containment(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -268,9 +261,9 @@ class TestAlvaDeckBackend(unittest.TestCase):
                 img.write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
 
                 settings = SettingsStore(tmp)
-                settings.update({"api_base_url": srv.base_url, "steam_userdata_dir": str(root / "userdata")})
+                settings.update({"steam_userdata_dir": str(root / "userdata")})
                 tokens = TokenStore(tmp)
-                client = AlvanistaClient(settings, tokens)
+                client = AlvanistaClient(settings, tokens, api_base_url=srv.base_url)
 
                 # 1. Device auth start + poll stores bearer token
                 started = client.device_auth_start("Steam Deck")
@@ -364,10 +357,9 @@ class TestAlvaDeckBackend(unittest.TestCase):
                 self.assertFalse(configs[0].alvanista_configured)
 
                 settings = SettingsStore(tmp)
-                settings.update({"api_base_url": srv.base_url})
                 tokens = TokenStore(tmp)
                 tokens.save("tok_test_abc")
-                client = AlvanistaClient(settings, tokens)
+                client = AlvanistaClient(settings, tokens, api_base_url=srv.base_url)
 
                 overview = client.get_cloud_save_overview(home_override=fake_home)
                 self.assertTrue(overview["entitled"])

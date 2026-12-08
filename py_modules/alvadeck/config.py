@@ -10,17 +10,13 @@ from __future__ import annotations
 import json
 import os
 import stat
-import urllib.parse
 from pathlib import Path
 from typing import Any
 
-DEFAULT_API_BASE_URL = "https://api.alvanista.com"
-DEFAULT_WEB_BASE_URL = "https://www.alvanista.com"
+API_BASE_URL = "https://api.alvanista.com"
 DEFAULT_PC_PLATFORM_ID = 6
 
 DEFAULT_SETTINGS: dict[str, Any] = {
-    "api_base_url": DEFAULT_API_BASE_URL,
-    "web_base_url": DEFAULT_WEB_BASE_URL,
     "auto_presence": True,
     "auto_history_sync": True,
     "default_visibility": "public",
@@ -35,24 +31,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 VALID_VISIBILITIES = {"public", "friends", "private"}
 VALID_TARGETS = {"gamelog", "timeline"}
 VALID_LANGUAGES = {"auto", "pt", "en", "ja", "zh"}
-LOCAL_DEV_HOSTS = {"localhost", "127.0.0.1", "::1"}
-
-
-def validate_base_url(raw: str, fallback: str) -> str:
-    """Enforce HTTPS for remote URLs; allow plaintext HTTP only on loopback for local dev."""
-    cleaned = raw.strip().rstrip("/")
-    if not cleaned:
-        return fallback
-    parsed = urllib.parse.urlparse(cleaned)
-    scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").lower()
-    if not host:
-        raise ValueError("URL must include a valid hostname")
-    if scheme == "https":
-        return cleaned
-    if scheme == "http" and host in LOCAL_DEV_HOSTS:
-        return cleaned
-    raise ValueError("Remote API/Web URLs must use HTTPS")
 
 
 def _atomic_write_text(path: Path, content: str, private: bool = False) -> None:
@@ -109,12 +87,6 @@ class SettingsStore:
             if key == "custom_appid_map" and isinstance(val, dict):
                 merged[key] = {str(k): str(v) for k, v in val.items() if k and v}
                 continue
-            if key in ("api_base_url", "web_base_url") and isinstance(val, str):
-                try:
-                    merged[key] = validate_base_url(val, str(default_val))
-                except ValueError:
-                    merged[key] = default_val
-                continue
             merged[key] = val
         return merged
 
@@ -129,8 +101,6 @@ class SettingsStore:
                 continue
             if key == "language" and val not in VALID_LANGUAGES:
                 continue
-            if key in ("api_base_url", "web_base_url") and isinstance(val, str):
-                val = validate_base_url(val, str(DEFAULT_SETTINGS[key]))
             if key == "pc_platform_id":
                 try:
                     val = int(val)
