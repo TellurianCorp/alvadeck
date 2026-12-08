@@ -1,0 +1,11 @@
+{
+  "name": "AlvaDeck",
+  "author": "Tellurian Corp",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": ["alvanista", "social", "screenshots", "tracking", "steamdeck"],
+    "description": "Official Alvanista integration for Steam Deck: share screenshots to Gamelog or Timeline, sync play history and Steam achievements, pair RetroArch Cloud Save, post quick check-ins and reviews, and follow your Gamers feed from Gaming Mode.",
+    "image": "https://raw.githubusercontent.com/TellurianCorp/alvadeck/main/assets/store-banner.png"
+  }
+}

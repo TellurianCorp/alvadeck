@@ -1,0 +1,925 @@
+"""High-level Alvanista API v1 client for AlvaDeck.
+
+Design guarantees:
+- Play-history separation: automatic play sync writes only to
+  POST /api/v1/gamers/:gamer_id/history/upsert with an explicit playtime_mode,
+  never modifying collection ownership.
+- Authoritative likes: timeline post like counts and states are read from
+  GET /api/v1/likes/status instead of legacy post fields.
+- Content visibility: supports public, friends (displayed as Gamers), private.
+"""
+
+from __future__ import annotations
+
+import html
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+from .cloud_saves import (
+    DAV_USERNAME,
+    apply_retroarch_cloud_sync,
+    discover_retroarch_configs,
+    is_retroarch_running,
+    validate_retroarch_config_path,
+)
+from .config import SaveDeviceStore, SettingsStore, TokenStore
+from .http_client import AlvaApiError, HttpClient
+from .steam import validate_screenshot_path
+
+VALID_CHECKIN_STATUSES = {"playing", "played", "finished", "replaying", "dropped"}
+VALID_HISTORY_STATUSES = {
+    "playing",
+    "played",
+    "finished",
+    "completed",
+    "abandoned",
+    "unplayed",
+    "backlog",
+    "want_to_play",
+}
+VALID_PLAYTIME_MODES = {"add", "replace"}
+VALID_VISIBILITIES = {"public", "friends", "private"}
+
+
+class AlvanistaClient:
+    """Orchestrates Alvanista API calls, identity caching, Steam matching, and Cloud Save pairing."""
+
+    def __init__(
+        self,
+        settings: SettingsStore,
+        tokens: TokenStore,
+        save_devices: SaveDeviceStore | None = None,
+    ) -> None:
+        self.settings = settings
+        self.tokens = tokens
+        self.save_devices = save_devices or SaveDeviceStore(settings.dir)
+        self._identity_cache: dict[str, Any] | None = None
+        self._synced_steam_map: dict[str, dict[str, Any]] | None = None
+
+    def _http(self) -> HttpClient:
+        cfg = self.settings.load()
+        lang = cfg.get("language", "auto")
+        locale = "en" if lang == "auto" else str(lang)
+        return HttpClient(base_url=str(cfg["api_base_url"]), locale=locale)
+
+    def _require_token(self) -> str:
+        token = self.tokens.load()
+        if not token:
+            raise AlvaApiError(status=401, code="not_authenticated", message="Not signed in to Alvanista")
+        return token
+
+    def invalidate_caches(self) -> None:
+        self._identity_cache = None
+        self._synced_steam_map = None
+
+    # ── Authentication ──────────────────────────────────────────────────
+
+    def is_authenticated(self) -> bool:
+        return self.tokens.load() is not None
+
+    def device_auth_start(self, device_name: str = "Steam Deck") -> dict[str, Any]:
+        return self._http().request_json(
+            "POST",
+            "/api/v1/auth/device/start",
+            json_body={"device_name": device_name or "Steam Deck"},
+        )
+
+    def device_auth_poll(self, device_code: str) -> dict[str, Any]:
+        resp = self._http().request_json(
+            "POST",
+            "/api/v1/auth/device/poll",
+            json_body={"device_code": device_code},
+        )
+        if isinstance(resp, dict) and resp.get("status") == "approved" and resp.get("access_token"):
+            self.tokens.save(str(resp["access_token"]))
+            self.invalidate_caches()
+            return {"status": "approved", "authenticated": True}
+        return {"status": resp.get("status", "pending") if isinstance(resp, dict) else "pending"}
+
+    def exchange_handoff_code(self, code: str) -> dict[str, Any]:
+        resp = self._http().request_json(
+            "POST",
+            "/api/v1/auth/desktop-exchange",
+            json_body={"code": code.strip()},
+        )
+        token = resp.get("access_token") if isinstance(resp, dict) else None
+        if not token:
+            raise AlvaApiError(status=400, code="invalid_code", message="Invalid handoff code")
+        self.tokens.save(str(token))
+        self.invalidate_caches()
+        return {"authenticated": True}
+
+    def login_with_password(self, identifier: str, password: str) -> dict[str, Any]:
+        resp = self._http().request_json(
+            "POST",
+            "/api/v1/auth/login",
+            json_body={"identifier": identifier.strip(), "password": password},
+        )
+        token = resp.get("access_token") if isinstance(resp, dict) else None
+        if not token:
+            raise AlvaApiError(status=401, code="login_failed", message="Login did not return an access token")
+        self.tokens.save(str(token))
+        self.invalidate_caches()
+        return {"authenticated": True}
+
+    def save_session_token(self, token: str) -> dict[str, Any]:
+        self.tokens.save(token)
+        self.invalidate_caches()
+        try:
+            me = self.get_me(force_refresh=True)
+            return {"authenticated": True, "me": me}
+        except AlvaApiError:
+            self.tokens.clear()
+            self.invalidate_caches()
+            raise
+
+    def logout(self) -> dict[str, Any]:
+        # Retire this Deck's own Cloud Save device token cleanly if present.
+        device_token = self.save_devices.load_token()
+        if device_token:
+            try:
+                self._http().request_json("DELETE", "/api/v1/saves/device", token=device_token)
+            except AlvaApiError:
+                pass
+            self.save_devices.clear()
+
+        token = self.tokens.load()
+        if token:
+            try:
+                self._http().request_json("POST", "/api/v1/auth/logout", token=token)
+            except AlvaApiError:
+                pass
+        self.tokens.clear()
+        self.invalidate_caches()
+        return {"authenticated": False}
+
+    # ── Identity ────────────────────────────────────────────────────────
+
+    def get_me(self, force_refresh: bool = False) -> dict[str, Any]:
+        if self._identity_cache is not None and not force_refresh:
+            return dict(self._identity_cache)
+
+        token = self._require_token()
+        http = self._http()
+        me = http.request_json("GET", "/api/v1/auth/me", token=token)
+        if not isinstance(me, dict):
+            raise AlvaApiError(status=502, code="invalid_response", message="Unexpected /auth/me payload")
+
+        user_id = str(me.get("user_id") or "")
+        alva_id = str(me.get("alva_id") or "")
+        identity: dict[str, Any] = {
+            "user_id": user_id,
+            "alva_id": alva_id,
+            "gamer_id": "",
+            "username": "",
+            "avatar_url": "",
+            "friends_count": me.get("friends_count"),
+            "following_count": me.get("following_count"),
+        }
+
+        if user_id:
+            try:
+                gamer = http.request_json(
+                    "GET",
+                    f"/api/v1/users/{urllib.parse.quote(user_id, safe='')}/gamer",
+                    token=token,
+                )
+                if isinstance(gamer, dict):
+                    profile = gamer.get("gamer") if isinstance(gamer.get("gamer"), dict) else gamer
+                    identity["gamer_id"] = str(
+                        profile.get("gamer_id")
+                        or profile.get("id")
+                        or gamer.get("gamer_id")
+                        or ""
+                    )
+                    identity["username"] = str(profile.get("username") or gamer.get("username") or "")
+                    identity["avatar_url"] = str(
+                        profile.get("avatar_url")
+                        or profile.get("avatar")
+                        or gamer.get("avatar_url")
+                        or ""
+                    )
+            except AlvaApiError:
+                pass
+
+        self._identity_cache = dict(identity)
+        return identity
+
+    def _require_gamer_id(self) -> str:
+        me = self.get_me()
+        gamer_id = me.get("gamer_id") or ""
+        if not gamer_id:
+            raise AlvaApiError(status=400, code="missing_gamer_id", message="Could not resolve GamerID for account")
+        return str(gamer_id)
+
+    # ── Game Resolution (Steam AppID -> Alvanista game_id) ──────────────
+
+    def _load_synced_steam_map(self, force_refresh: bool = False) -> dict[str, dict[str, Any]]:
+        if self._synced_steam_map is not None and not force_refresh:
+            return self._synced_steam_map
+
+        token = self._require_token()
+        gamer_id = self._require_gamer_id()
+        mapping: dict[str, dict[str, Any]] = {}
+        try:
+            resp = self._http().request_json(
+                "GET",
+                f"/api/v1/gamers/{urllib.parse.quote(gamer_id, safe='')}/synced-games",
+                token=token,
+                query={"platform": "steam", "limit": 500},
+            )
+            items = []
+            if isinstance(resp, dict):
+                items = resp.get("games") or resp.get("items") or resp.get("synced_games") or []
+            elif isinstance(resp, list):
+                items = resp
+            for row in items:
+                if not isinstance(row, dict):
+                    continue
+                ext_id = str(row.get("external_id") or row.get("platform_game_id") or "").strip()
+                game_id = str(row.get("matched_game_id") or row.get("game_id") or "").strip()
+                if ext_id and game_id:
+                    mapping[ext_id] = {
+                        "game_id": game_id,
+                        "title": str(row.get("name") or row.get("game_title") or ""),
+                        "cover_url": str(row.get("cover_url") or row.get("game_cover_url") or ""),
+                        "source": "synced_games",
+                    }
+        except AlvaApiError:
+            pass
+        self._synced_steam_map = mapping
+        return mapping
+
+    def search_games(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
+        q = query.strip()
+        if not q:
+            return []
+        token = self.tokens.load()
+        resp = self._http().request_json(
+            "GET",
+            "/api/v1/games/search",
+            token=token,
+            query={"q": q, "limit": limit},
+        )
+        raw_games: list[Any] = []
+        if isinstance(resp, dict):
+            raw_games = resp.get("games") or resp.get("items") or resp.get("results") or []
+        elif isinstance(resp, list):
+            raw_games = resp
+
+        normalized: list[dict[str, Any]] = []
+        for g in raw_games:
+            if not isinstance(g, dict):
+                continue
+            gid = str(g.get("id") or g.get("game_id") or "").strip()
+            if not gid:
+                continue
+            meta = g.get("metadata") if isinstance(g.get("metadata"), dict) else {}
+            normalized.append(
+                {
+                    "game_id": gid,
+                    "title": str(g.get("title") or g.get("name") or ""),
+                    "cover_url": str(g.get("cover_url") or g.get("cover") or ""),
+                    "steamdb_id": str(g.get("steamdb_id") or meta.get("steam_appid") or ""),
+                    "release_year": g.get("release_year"),
+                }
+            )
+        return normalized
+
+    def resolve_steam_game(self, steam_appid: str, game_name: str = "") -> dict[str, Any] | None:
+        appid = str(steam_appid).strip()
+        cfg = self.settings.load()
+
+        custom_map = cfg.get("custom_appid_map", {})
+        if appid and appid in custom_map:
+            return {
+                "game_id": str(custom_map[appid]),
+                "title": game_name,
+                "cover_url": "",
+                "source": "custom_map",
+            }
+
+        if appid and self.is_authenticated():
+            synced = self._load_synced_steam_map()
+            if appid in synced:
+                return dict(synced[appid])
+
+        if appid:
+            try:
+                for candidate in self.search_games(appid, limit=8):
+                    if candidate.get("steamdb_id") == appid:
+                        return {
+                            "game_id": candidate["game_id"],
+                            "title": candidate["title"] or game_name,
+                            "cover_url": candidate["cover_url"],
+                            "source": "steam_appid_search",
+                        }
+            except AlvaApiError:
+                pass
+
+        cleaned_name = game_name.strip()
+        if cleaned_name:
+            try:
+                candidates = self.search_games(cleaned_name, limit=8)
+                lower_target = cleaned_name.lower()
+                for candidate in candidates:
+                    if candidate["title"].strip().lower() == lower_target:
+                        return {
+                            "game_id": candidate["game_id"],
+                            "title": candidate["title"],
+                            "cover_url": candidate["cover_url"],
+                            "source": "title_exact",
+                        }
+                if candidates:
+                    top = candidates[0]
+                    return {
+                        "game_id": top["game_id"],
+                        "title": top["title"],
+                        "cover_url": top["cover_url"],
+                        "source": "title_best",
+                    }
+            except AlvaApiError:
+                pass
+
+        return None
+
+    # ── Presence / Live Activity ────────────────────────────────────────
+
+    def get_my_status(self) -> Any:
+        token = self._require_token()
+        return self._http().request_json("GET", "/api/v1/activity/status", token=token)
+
+    def set_playing_status(
+        self,
+        *,
+        game_id: str = "",
+        game_title: str = "",
+        custom_message: str = "",
+        platform: str = "Steam Deck",
+        expires_in_hours: int = 4,
+    ) -> Any:
+        token = self._require_token()
+        return self._http().request_json(
+            "PUT",
+            "/api/v1/activity/status",
+            token=token,
+            json_body={
+                "game_id": game_id,
+                "game_title": game_title,
+                "custom_message": custom_message[:140],
+                "platform": platform,
+                "expires_in_hours": max(0, int(expires_in_hours)),
+            },
+        )
+
+    def clear_my_status(self) -> Any:
+        token = self._require_token()
+        return self._http().request_json("DELETE", "/api/v1/activity/status", token=token)
+
+    # ── History & Steam Sync ────────────────────────────────────────────
+
+    def upsert_history(
+        self,
+        *,
+        game_id: str,
+        status: str,
+        platform_id: int | None = None,
+        platform_name: str = "PC (Steam Deck)",
+        game_title: str = "",
+        game_cover_url: str = "",
+        playtime_minutes: int | None = None,
+        playtime_mode: str | None = None,
+        progress: int | None = None,
+        source: str = "manual",
+        last_played_at: str | None = None,
+    ) -> Any:
+        if status not in VALID_HISTORY_STATUSES:
+            raise AlvaApiError(status=400, code="invalid_status", message=f"Invalid history status: {status}")
+
+        token = self._require_token()
+        gamer_id = self._require_gamer_id()
+        cfg = self.settings.load()
+        pid = int(platform_id if platform_id is not None else cfg.get("pc_platform_id", 6))
+
+        payload: dict[str, Any] = {
+            "game_id": game_id,
+            "platform_id": pid,
+            "platform_name": platform_name,
+            "status": status,
+            "source": source,
+        }
+        if game_title:
+            payload["game_title"] = game_title
+        if game_cover_url:
+            payload["game_cover_url"] = game_cover_url
+        if progress is not None:
+            payload["progress"] = max(0, min(100, int(progress)))
+        if last_played_at:
+            payload["last_played_at"] = last_played_at
+
+        if playtime_minutes is not None:
+            mode = playtime_mode or "replace"
+            if mode not in VALID_PLAYTIME_MODES:
+                raise AlvaApiError(
+                    status=400,
+                    code="invalid_playtime_mode",
+                    message="playtime_mode must be 'add' or 'replace'",
+                )
+            total_min = max(0, int(playtime_minutes))
+            payload["playtime_hours"] = total_min // 60
+            payload["playtime_minutes"] = total_min % 60
+            payload["playtime_mode"] = mode
+
+        return self._http().request_json(
+            "POST",
+            f"/api/v1/gamers/{urllib.parse.quote(gamer_id, safe='')}/history/upsert",
+            token=token,
+            json_body=payload,
+        )
+
+    def get_history(self, *, status: str = "", limit: int = 20, offset: int = 0) -> Any:
+        token = self._require_token()
+        gamer_id = self._require_gamer_id()
+        return self._http().request_json(
+            "GET",
+            f"/api/v1/gamers/{urllib.parse.quote(gamer_id, safe='')}/history",
+            token=token,
+            query={"status": status or None, "limit": limit, "offset": offset, "sort": "updated_at", "order": "desc"},
+        )
+
+    def get_history_stats(self) -> Any:
+        token = self._require_token()
+        gamer_id = self._require_gamer_id()
+        return self._http().request_json(
+            "GET",
+            f"/api/v1/gamers/{urllib.parse.quote(gamer_id, safe='')}/history/stats",
+            token=token,
+        )
+
+    def trigger_steam_sync(self) -> dict[str, Any]:
+        token = self._require_token()
+        gamer_id = self._require_gamer_id()
+        http = self._http()
+        encoded = urllib.parse.quote(gamer_id, safe="")
+        results: dict[str, Any] = {}
+        results["platforms_sync"] = http.request_json(
+            "POST",
+            f"/api/v1/gamers/{encoded}/platforms/sync",
+            token=token,
+            json_body={"platform": "steam"},
+        )
+        try:
+            results["achievements_sync"] = http.request_json(
+                "POST",
+                f"/api/v1/gamers/{encoded}/achievements/sync-steam",
+                token=token,
+                json_body={},
+            )
+        except AlvaApiError as exc:
+            results["achievements_sync_error"] = {"code": exc.code, "message": exc.message}
+        self._synced_steam_map = None
+        return results
+
+    # ── Hybrid Cloud Save Overview & RetroArch WebDAV Pairing ───────────
+
+    def get_cloud_save_overview(self, *, home_override: Path | None = None) -> dict[str, Any]:
+        token = self._require_token()
+        http = self._http()
+
+        devices_resp = http.request_json("GET", "/api/v1/me/save-devices", token=token)
+        devices = devices_resp.get("devices", []) if isinstance(devices_resp, dict) else []
+
+        quota: Any = None
+        quota_entitled = True
+        try:
+            quota = http.request_json("GET", "/api/v1/saves/quota", token=token)
+        except AlvaApiError as exc:
+            if exc.status == 402:
+                quota_entitled = False
+            elif exc.status not in (404, 503):
+                raise
+
+        configs = [c.to_dict() for c in discover_retroarch_configs(home_override=home_override)]
+
+        local_meta = self.save_devices.load_meta()
+        this_deck_device_id = ""
+        if local_meta:
+            local_id = local_meta["device_id"]
+            if any(isinstance(d, dict) and str(d.get("id")) == local_id for d in devices):
+                this_deck_device_id = local_id
+            else:
+                # Revoked remotely on /sync -> drop stale local credentials.
+                self.save_devices.clear()
+
+        return {
+            "devices": devices,
+            "quota": quota,
+            "entitled": quota_entitled,
+            "this_deck_device_id": this_deck_device_id,
+            "retroarch_configs": configs,
+            "retroarch_running": is_retroarch_running(),
+        }
+
+    def register_deck_save_device(self, label: str = "Steam Deck") -> dict[str, Any]:
+        token = self._require_token()
+        clean_label = (label.strip() or "Steam Deck")[:80]
+        created = self._http().request_json(
+            "POST",
+            "/api/v1/me/save-devices",
+            token=token,
+            json_body={"label": clean_label, "client_kind": "steamdeck"},
+        )
+        device_token = created.get("token") if isinstance(created, dict) else ""
+        device_id = str(created.get("id") or "") if isinstance(created, dict) else ""
+        if not device_token or not device_id:
+            raise AlvaApiError(status=502, code="save_device_no_token", message="Server did not return a device token")
+
+        self.save_devices.save(
+            token=str(device_token),
+            device_id=device_id,
+            label=str(created.get("label") or clean_label),
+            client_kind=str(created.get("client_kind") or "steamdeck"),
+        )
+        return {
+            "id": device_id,
+            "label": str(created.get("label") or clean_label),
+            "client_kind": str(created.get("client_kind") or "steamdeck"),
+            "token_prefix": str(created.get("token_prefix") or ""),
+        }
+
+    def revoke_save_device(self, device_id: str) -> dict[str, Any]:
+        token = self._require_token()
+        clean_id = device_id.strip()
+        self._http().request_json(
+            "DELETE",
+            f"/api/v1/me/save-devices/{urllib.parse.quote(clean_id, safe='')}",
+            token=token,
+        )
+        local_meta = self.save_devices.load_meta()
+        if local_meta and local_meta.get("device_id") == clean_id:
+            self.save_devices.clear()
+        return {"revoked": True}
+
+    def pair_retroarch_new(
+        self,
+        *,
+        config_path: str,
+        label: str = "Steam Deck (RetroArch)",
+        home_override: Path | None = None,
+        check_running: bool = True,
+    ) -> dict[str, Any]:
+        token = self._require_token()
+        # Validate target path and running state BEFORE minting a device token on the server.
+        if check_running and is_retroarch_running():
+            raise AlvaApiError(
+                status=409,
+                code="retroarch_running",
+                message="Close RetroArch before pairing Cloud Save",
+            )
+        validated_path = validate_retroarch_config_path(config_path, home_override=home_override)
+
+        clean_label = (label.strip() or "Steam Deck (RetroArch)")[:80]
+        created = self._http().request_json(
+            "POST",
+            "/api/v1/me/save-devices",
+            token=token,
+            json_body={"label": clean_label, "client_kind": "retroarch"},
+        )
+        device_token = created.get("token") if isinstance(created, dict) else ""
+        if not device_token:
+            raise AlvaApiError(status=502, code="save_device_no_token", message="Server did not return a device token")
+
+        cfg = self.settings.load()
+        dav_url = f"{str(cfg['api_base_url']).rstrip('/')}/dav/"
+        applied = apply_retroarch_cloud_sync(
+            config_path=str(validated_path),
+            dav_url=dav_url,
+            token=str(device_token),
+            username=DAV_USERNAME,
+            home_override=home_override,
+            check_running=check_running,
+        )
+        return {
+            "device_id": created.get("id", ""),
+            "label": created.get("label", clean_label),
+            "path": applied["path"],
+            "backup": applied["backup"],
+        }
+
+    def pair_retroarch_with_code(
+        self,
+        *,
+        config_path: str,
+        pair_code: str,
+        home_override: Path | None = None,
+        check_running: bool = True,
+    ) -> dict[str, Any]:
+        if check_running and is_retroarch_running():
+            raise AlvaApiError(
+                status=409,
+                code="retroarch_running",
+                message="Close RetroArch before pairing Cloud Save",
+            )
+        validated_path = validate_retroarch_config_path(config_path, home_override=home_override)
+
+        resp = self._http().request_json(
+            "POST",
+            "/api/v1/sync/pair/exchange",
+            json_body={"code": pair_code.strip()},
+        )
+        device_token = resp.get("token") if isinstance(resp, dict) else ""
+        if not device_token:
+            raise AlvaApiError(status=404, code="pair_code_invalid", message="Invalid or expired pairing code")
+
+        cfg = self.settings.load()
+        dav_url = f"{str(cfg['api_base_url']).rstrip('/')}/dav/"
+        applied = apply_retroarch_cloud_sync(
+            config_path=str(validated_path),
+            dav_url=dav_url,
+            token=str(device_token),
+            username=str(resp.get("username") or DAV_USERNAME),
+            home_override=home_override,
+            check_running=check_running,
+        )
+        return {
+            "label": str(resp.get("label") or "RetroArch"),
+            "path": applied["path"],
+            "backup": applied["backup"],
+        }
+
+    # ── Check-ins & Reviews ─────────────────────────────────────────────
+
+    def create_checkin(
+        self,
+        *,
+        game_id: str,
+        status: str,
+        comment: str = "",
+        playtime_min: int = 0,
+        spoiler: bool = False,
+        game_title: str = "",
+        game_cover_url: str = "",
+        platform_id: int | None = None,
+    ) -> Any:
+        if status not in VALID_CHECKIN_STATUSES:
+            raise AlvaApiError(
+                status=400,
+                code="invalid_status",
+                message="status must be playing, played, finished, replaying, or dropped",
+            )
+        token = self._require_token()
+        cfg = self.settings.load()
+        pid = int(platform_id if platform_id is not None else cfg.get("pc_platform_id", 6))
+
+        body: dict[str, Any] = {
+            "game_id": game_id,
+            "platform": "Steam Deck",
+            "platform_id": pid,
+            "status": status,
+            "spoiler": bool(spoiler),
+        }
+        if comment.strip():
+            body["comment"] = f"<p>{html.escape(comment.strip())}</p>"
+        if playtime_min > 0:
+            body["playtime_min"] = int(playtime_min)
+        if game_title:
+            body["game_title"] = game_title
+        if game_cover_url:
+            body["game_cover_url"] = game_cover_url
+
+        return self._http().request_json("POST", "/api/v1/checkins", token=token, json_body=body)
+
+    def create_review(
+        self,
+        *,
+        game_id: str,
+        title: str,
+        body: str,
+        locale: str = "pt",
+        scores: dict[str, float] | None = None,
+    ) -> Any:
+        token = self._require_token()
+        lang = locale if locale in ("pt", "en", "ja", "zh") else "en"
+        clean_body = body.strip()
+        if not clean_body:
+            raise AlvaApiError(status=400, code="empty_body", message="Review text is required")
+
+        payload: dict[str, Any] = {
+            "game_id": game_id,
+            "content": {
+                lang: {
+                    "title": title.strip(),
+                    "body": f"<p>{html.escape(clean_body)}</p>",
+                }
+            },
+        }
+        if scores:
+            allowed_keys = {"overall", "gameplay", "story", "music", "graphics", "accessibility"}
+            filtered = {k: float(v) for k, v in scores.items() if k in allowed_keys and v is not None}
+            if filtered:
+                payload["scores"] = filtered
+
+        return self._http().request_json("POST", "/api/v1/reviews", token=token, json_body=payload)
+
+    # ── Screenshots (Gamelog + Direct Timeline) ─────────────────────────
+
+    def upload_screenshot_to_gamelog(
+        self,
+        *,
+        game_id: str,
+        file_path: str,
+        caption: str = "",
+        visibility: str = "public",
+        platform_id: int | None = None,
+        taken_at: str = "",
+        share_to_timeline: bool = False,
+        share_text: str = "",
+    ) -> dict[str, Any]:
+        if visibility not in VALID_VISIBILITIES:
+            raise AlvaApiError(status=400, code="invalid_visibility", message="Invalid visibility")
+        token = self._require_token()
+        gamer_id = self._require_gamer_id()
+        cfg = self.settings.load()
+        validated_file = validate_screenshot_path(
+            file_path,
+            userdata_override=str(cfg.get("steam_userdata_dir") or ""),
+        )
+        pid = int(platform_id if platform_id is not None else cfg.get("pc_platform_id", 6))
+
+        fields: dict[str, str] = {
+            "kind": "screenshot",
+            "visibility": visibility,
+            "platform_id": str(pid),
+        }
+        if caption.strip():
+            fields["body"] = caption.strip()
+        if taken_at:
+            fields["taken_at"] = taken_at
+
+        http = self._http()
+        encoded_gamer = urllib.parse.quote(gamer_id, safe="")
+        encoded_game = urllib.parse.quote(game_id, safe="")
+        item = http.upload_file(
+            f"/api/v1/gamers/{encoded_gamer}/gamelog/games/{encoded_game}/items",
+            token=token,
+            file_path=validated_file,
+            file_field="file",
+            fields=fields,
+        )
+
+        result: dict[str, Any] = {"item": item, "shared_post": None}
+        if share_to_timeline and visibility in ("public", "friends") and isinstance(item, dict) and item.get("id"):
+            item_id = urllib.parse.quote(str(item["id"]), safe="")
+            shared = http.request_json(
+                "POST",
+                f"/api/v1/gamers/{encoded_gamer}/gamelog/items/{item_id}/share",
+                token=token,
+                json_body={
+                    "text": (share_text or caption).strip(),
+                    "visibility": visibility,
+                },
+            )
+            result["shared_post"] = shared
+        return result
+
+    def upload_screenshot_to_timeline(
+        self,
+        *,
+        file_path: str,
+        caption: str = "",
+        visibility: str = "public",
+        game_id: str = "",
+        is_spoiler: bool = False,
+    ) -> dict[str, Any]:
+        if visibility not in VALID_VISIBILITIES:
+            raise AlvaApiError(status=400, code="invalid_visibility", message="Invalid visibility")
+        token = self._require_token()
+        cfg = self.settings.load()
+        validated_file = validate_screenshot_path(
+            file_path,
+            userdata_override=str(cfg.get("steam_userdata_dir") or ""),
+        )
+        http = self._http()
+        uploaded = http.upload_file(
+            "/api/v1/uploads/image",
+            token=token,
+            file_path=validated_file,
+            file_field="file",
+        )
+        image_url = uploaded.get("url") if isinstance(uploaded, dict) else ""
+        if not image_url:
+            raise AlvaApiError(status=502, code="upload_no_url", message="Image upload did not return a URL")
+
+        parts: list[str] = []
+        if caption.strip():
+            parts.append(f"<p>{html.escape(caption.strip())}</p>")
+        parts.append(f'<p><img src="{html.escape(str(image_url))}" alt="" /></p>')
+
+        payload: dict[str, Any] = {
+            "content": "".join(parts),
+            "visibility": visibility,
+            "is_spoiler": bool(is_spoiler),
+        }
+        if game_id:
+            payload["game_id"] = game_id
+
+        post = http.request_json("POST", "/api/v1/timeline", token=token, json_body=payload)
+        return {"image_url": image_url, "post": post}
+
+    # ── Social: Feed, Likes (/likes/status), Gamers, Notifications ──────
+
+    def get_home_timeline(self, *, page: int = 1, page_size: int = 12, scope: str = "") -> dict[str, Any]:
+        token = self._require_token()
+        http = self._http()
+        resp = http.request_json(
+            "GET",
+            "/api/v1/timeline",
+            token=token,
+            query={"page": page, "page_size": page_size, "scope": scope or None},
+        )
+        posts: list[Any] = []
+        if isinstance(resp, dict):
+            posts = resp.get("posts") or resp.get("items") or []
+        elif isinstance(resp, list):
+            posts = resp
+
+        # Fetch authoritative like state/count via GET /api/v1/likes/status
+        enriched: list[dict[str, Any]] = []
+        for raw_post in posts:
+            if not isinstance(raw_post, dict):
+                continue
+            post = dict(raw_post)
+            post.pop("like_count", None)
+            post_id = str(post.get("post_id") or post.get("id") or "")
+            if post_id:
+                try:
+                    like_status = http.request_json(
+                        "GET",
+                        "/api/v1/likes/status",
+                        token=token,
+                        query={"target_type": "post", "target_id": post_id},
+                    )
+                    if isinstance(like_status, dict):
+                        post["liked"] = bool(like_status.get("liked", False))
+                        if "count" in like_status and like_status["count"] is not None:
+                            post["likes_count"] = int(like_status["count"])
+                except AlvaApiError:
+                    pass
+            enriched.append(post)
+
+        return {
+            "items": enriched,
+            "page": page,
+            "page_size": page_size,
+            "has_more": bool(resp.get("has_more")) if isinstance(resp, dict) else len(enriched) >= page_size,
+        }
+
+    def toggle_like(self, target_type: str, target_id: str) -> Any:
+        token = self._require_token()
+        return self._http().request_json(
+            "POST",
+            "/api/v1/likes",
+            token=token,
+            json_body={"target_type": target_type, "target_id": target_id},
+        )
+
+    def list_gamers(self, *, online_only: bool = False, page: int = 1, page_size: int = 30) -> Any:
+        token = self._require_token()
+        path = "/api/v1/friends/online" if online_only else "/api/v1/friends"
+        return self._http().request_json(
+            "GET",
+            path,
+            token=token,
+            query={"page": page, "page_size": page_size},
+        )
+
+    def list_notifications(self, *, page: int = 1, page_size: int = 20) -> Any:
+        token = self._require_token()
+        return self._http().request_json(
+            "GET",
+            "/api/v1/notifications",
+            token=token,
+            query={"page": page, "page_size": page_size},
+        )
+
+    def get_unread_notifications_count(self) -> int:
+        token = self._require_token()
+        resp = self._http().request_json("GET", "/api/v1/notifications/unread-count", token=token)
+        if isinstance(resp, dict) and resp.get("count") is not None:
+            return int(resp["count"])
+        return 0
+
+    def mark_notification_read(self, notification_id: str) -> dict[str, Any]:
+        token = self._require_token()
+        self._http().request_json(
+            "POST",
+            f"/api/v1/notifications/{urllib.parse.quote(notification_id, safe='')}/read",
+            token=token,
+        )
+        return {"ok": True}
+
+    def mark_all_notifications_read(self) -> dict[str, Any]:
+        token = self._require_token()
+        self._http().request_json("POST", "/api/v1/notifications/read-all", token=token)
+        return {"ok": True}

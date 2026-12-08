@@ -1,0 +1,201 @@
+export type Visibility = "public" | "friends" | "private";
+export type ScreenshotTarget = "gamelog" | "timeline";
+export type LanguageSetting = "auto" | "pt" | "en" | "ja" | "zh";
+export type ResolvedLocale = "pt" | "en" | "ja" | "zh";
+
+export type CheckInStatus = "playing" | "played" | "finished" | "replaying" | "dropped";
+export type HistoryStatus =
+  | "playing"
+  | "played"
+  | "finished"
+  | "completed"
+  | "abandoned"
+  | "unplayed"
+  | "backlog"
+  | "want_to_play";
+
+export interface PluginSettings {
+  api_base_url: string;
+  web_base_url: string;
+  auto_presence: boolean;
+  auto_history_sync: boolean;
+  default_visibility: Visibility;
+  default_screenshot_target: ScreenshotTarget;
+  share_gamelog_by_default: boolean;
+  language: LanguageSetting;
+  pc_platform_id: number;
+  steam_userdata_dir: string;
+  custom_appid_map: Record<string, string>;
+}
+
+export interface UserIdentity {
+  user_id: string;
+  alva_id: string;
+  gamer_id: string;
+  username: string;
+  avatar_url: string;
+  friends_count?: number;
+  following_count?: number;
+}
+
+export interface SessionState {
+  authenticated: boolean;
+  me: UserIdentity | null;
+  expired?: boolean;
+  settings: PluginSettings;
+}
+
+export interface DeviceAuthStartResponse {
+  device_code: string;
+  user_code: string;
+  verification_uri: string;
+  verification_uri_complete: string;
+  expires_in: number;
+  interval: number;
+}
+
+export interface DeviceAuthPollResponse {
+  status: "pending" | "approved" | "expired";
+  authenticated?: boolean;
+}
+
+export interface ResolvedGame {
+  game_id: string;
+  title: string;
+  cover_url: string;
+  source: string;
+}
+
+export interface GameSearchItem {
+  game_id: string;
+  title: string;
+  cover_url: string;
+  steamdb_id: string;
+  release_year?: number | null;
+}
+
+export interface RunningSteamApp {
+  appid: string;
+  displayName: string;
+}
+
+export interface LocalScreenshot {
+  id: string;
+  steam_appid: string;
+  game_name: string;
+  file_path: string;
+  thumbnail_path: string;
+  filename: string;
+  size_bytes: number;
+  taken_at: string;
+  mtime: number;
+}
+
+export interface HistoryEntry {
+  id: string;
+  game_id: string;
+  platform_id: number;
+  platform_name?: string | null;
+  game_title?: string | null;
+  game_cover_url?: string | null;
+  status: string;
+  playtime_hours?: number;
+  playtime_minutes?: number;
+  progress?: number | null;
+  updated_at?: string;
+}
+
+export interface HistoryStats {
+  played?: number;
+  finished?: number;
+  playing?: number;
+  queue?: number;
+  lists?: number;
+}
+
+export interface TimelinePost {
+  id?: string;
+  post_id?: string;
+  user_id?: string;
+  username?: string;
+  author_username?: string;
+  author_name?: string;
+  avatar_url?: string;
+  title?: string;
+  content?: string;
+  post_type?: string;
+  game_id?: string;
+  game_title?: string;
+  created_at?: string;
+  liked?: boolean;
+  likes_count?: number;
+}
+
+export interface GamerItem {
+  friend_alva_id?: string;
+  friend_gamer_id?: string;
+  username: string;
+  avatar?: string;
+  activity?: {
+    active?: boolean;
+    status_type?: string;
+    game_title?: string;
+    custom_message?: string;
+    platform?: string;
+  };
+}
+
+export interface NotificationItem {
+  id: string;
+  type: string;
+  title: string;
+  body: string;
+  actor_username?: string;
+  is_read: boolean;
+  created_at: string;
+}
+
+export interface SaveDevice {
+  id: string;
+  label: string;
+  client_kind: string;
+  token_prefix?: string;
+  last_used_at?: string | null;
+  created_at?: string;
+}
+
+export interface SaveQuota {
+  used_bytes?: number;
+  limit_bytes?: number;
+  file_count?: number;
+}
+
+export interface RetroArchConfigInfo {
+  path: string;
+  kind: "flatpak" | "steam" | "native";
+  cloud_sync_enabled: boolean;
+  alvanista_configured: boolean;
+}
+
+export interface CloudSaveOverview {
+  devices: SaveDevice[];
+  quota: SaveQuota | null;
+  entitled: boolean;
+  this_deck_device_id?: string;
+  retroarch_configs: RetroArchConfigInfo[];
+  retroarch_running: boolean;
+}
+
+export interface RpcSuccess<T> {
+  ok: true;
+  data: T;
+}
+
+export interface RpcFailure {
+  ok: false;
+  status?: number;
+  code?: string;
+  error: string;
+}
+
+export type RpcResponse<T> = RpcSuccess<T> | RpcFailure;

@@ -1,0 +1,69 @@
+name: CI & Decky Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Run TypeScript tests
+        run: pnpm test
+
+      - name: Run Python tests
+        run: pnpm test:py
+
+      - name: Build Decky plugin bundle
+        run: pnpm build
+
+      - name: Package AlvaDeck.zip for Decky Loader
+        run: |
+          mkdir -p out/AlvaDeck
+          cp plugin.json package.json main.py LICENSE README.md out/AlvaDeck/
+          cp -r dist py_modules out/AlvaDeck/
+          find out/AlvaDeck -name "__pycache__" -type d -exec rm -rf {} +
+          (cd out && zip -r ../AlvaDeck.zip AlvaDeck)
+
+      - name: Upload AlvaDeck.zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AlvaDeck-zip
+          path: AlvaDeck.zip
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        permissions:
+          contents: write
+        with:
+          files: AlvaDeck.zip
+          generate_release_notes: true
