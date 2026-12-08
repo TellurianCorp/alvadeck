@@ -9,10 +9,16 @@ import {
 } from "@decky/ui";
 import { AlvaDeckError, backend } from "../api/rpc";
 import { isCacheFresh, socialCache } from "../cache/socialCache";
+import {
+  openInSteamDeckStore,
+  openSteamStoreSearch,
+  resolveSteamAppTitle,
+} from "../steam/storeNav";
 import { alvaTheme } from "../theme";
 import type { GamerItem, NotificationItem, TimelinePost } from "../types";
 import {
   extractFirstImageUrl,
+  extractSteamStoreLinks,
   formatPlaytime,
   formatShortDate,
   stripHtml,
@@ -41,6 +47,7 @@ export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProp
   const [expandedPosts, setExpandedPosts] = useState<Record<string, boolean>>({});
   const [revealedSpoilers, setRevealedSpoilers] = useState<Record<string, boolean>>({});
   const [likingIds, setLikingIds] = useState<Record<string, boolean>>({});
+  const [openingStoreIds, setOpeningStoreIds] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string>("");
 
@@ -187,6 +194,44 @@ export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProp
     }
   };
 
+  const handleOpenPostGameInStore = async (post: TimelinePost, postId: string) => {
+    const title = (post.game_title || "").trim();
+    if (!title || openingStoreIds[postId]) return;
+
+    // If the post already contains a direct Steam app link, jump straight to it
+    const directApp = extractSteamStoreLinks(
+      `${post.summary || ""}\n${post.content || ""}\n${post.title || ""}`,
+      title,
+    ).find((l) => l.kind === "app");
+    if (directApp) {
+      openInSteamDeckStore(directApp.storeUrl, directApp.appId);
+      return;
+    }
+
+    setOpeningStoreIds((prev) => ({ ...prev, [postId]: true }));
+    try {
+      const results = await backend.searchGames(title, 5).catch(() => []);
+      const lowerTitle = title.toLowerCase();
+      const match =
+        (post.game_id ? results.find((g) => g.game_id === post.game_id && g.steamdb_id) : null) ??
+        results.find((g) => g.title.trim().toLowerCase() === lowerTitle && g.steamdb_id) ??
+        results.find((g) => Boolean(g.steamdb_id));
+
+      if (match?.steamdb_id && /^\d+$/.test(match.steamdb_id.trim())) {
+        const appId = Number(match.steamdb_id.trim());
+        openInSteamDeckStore(`https://store.steampowered.com/app/${appId}/`, appId);
+      } else {
+        openSteamStoreSearch(title);
+      }
+    } finally {
+      setOpeningStoreIds((prev) => {
+        const next = { ...prev };
+        delete next[postId];
+        return next;
+      });
+    }
+  };
+
   const handleMarkRead = async (notif: NotificationItem) => {
     if (notif.is_read) return;
     try {
@@ -286,6 +331,17 @@ export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProp
               "Gamer";
             const avatarUrl = post.actor_avatar_url || post.avatar_url || "";
             const rawHtml = post.summary || post.content || "";
+            const sharedRaw = post.shared_post?.summary || post.shared_post?.content || "";
+            const steamLinks = extractSteamStoreLinks(
+              `${rawHtml}\n${post.title || ""}\n${sharedRaw}`,
+              post.game_title,
+            ).map((link) => {
+              const localSteamName = resolveSteamAppTitle(link.appId);
+              if (localSteamName && /^Steam App \d+$/i.test(link.label)) {
+                return { ...link, label: localSteamName };
+              }
+              return link;
+            });
             const fullBody = stripHtml(rawHtml);
             const isLong = fullBody.length > PREVIEW_CHAR_LIMIT;
             const isExpanded = Boolean(expandedPosts[postId]);
@@ -365,56 +421,76 @@ export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProp
                   )}
 
                   {post.game_title && (
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 8,
-                        background: alvaTheme.surface2,
-                        borderRadius: 6,
-                        padding: "6px 8px",
-                      }}
-                    >
-                      {post.game_cover_url && (
-                        <img
-                          src={post.game_cover_url}
-                          alt=""
-                          style={{
-                            width: 30,
-                            height: 40,
-                            borderRadius: 4,
-                            objectFit: "cover",
-                            flexShrink: 0,
-                          }}
-                        />
-                      )}
-                      <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+                    <Focusable style={{ width: "100%" }}>
+                      <DialogButton
+                        disabled={Boolean(openingStoreIds[postId])}
+                        onClick={() => void handleOpenPostGameInStore(post, postId)}
+                        style={{
+                          width: "100%",
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 8,
+                          background: alvaTheme.surface2,
+                          border: `1px solid ${alvaTheme.border}`,
+                          borderRadius: 6,
+                          padding: "6px 8px",
+                          textAlign: "left",
+                        }}
+                      >
+                        {post.game_cover_url && (
+                          <img
+                            src={post.game_cover_url}
+                            alt=""
+                            style={{
+                              width: 30,
+                              height: 40,
+                              borderRadius: 4,
+                              objectFit: "cover",
+                              flexShrink: 0,
+                            }}
+                          />
+                        )}
                         <div
                           style={{
-                            fontSize: 12,
-                            fontWeight: 700,
-                            color: alvaTheme.text,
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 2,
+                            minWidth: 0,
+                            flex: 1,
                           }}
                         >
-                          {post.game_title}
+                          <div
+                            style={{
+                              fontSize: 12,
+                              fontWeight: 700,
+                              color: alvaTheme.text,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {post.game_title}
+                          </div>
+                          {(checkInStatusLabel || post.checkin_platform || checkInPlaytime) && (
+                            <div style={{ fontSize: 10, color: alvaTheme.emerald }}>
+                              {[checkInStatusLabel, post.checkin_platform, checkInPlaytime]
+                                .filter(Boolean)
+                                .join(" · ")}
+                            </div>
+                          )}
+                          {typeof post.review_scores?.overall === "number" && (
+                            <div style={{ fontSize: 10, color: alvaTheme.accent, fontWeight: 700 }}>
+                              ★ {post.review_scores.overall}/10
+                            </div>
+                          )}
+                          <div style={{ fontSize: 10, color: alvaTheme.brandLight }}>
+                            {openingStoreIds[postId]
+                              ? t("social.openingStore")
+                              : t("social.openGameInStore")}
+                          </div>
                         </div>
-                        {(checkInStatusLabel || post.checkin_platform || checkInPlaytime) && (
-                          <div style={{ fontSize: 10, color: alvaTheme.emerald }}>
-                            {[checkInStatusLabel, post.checkin_platform, checkInPlaytime]
-                              .filter(Boolean)
-                              .join(" · ")}
-                          </div>
-                        )}
-                        {typeof post.review_scores?.overall === "number" && (
-                          <div style={{ fontSize: 10, color: alvaTheme.accent, fontWeight: 700 }}>
-                            ★ {post.review_scores.overall}/10
-                          </div>
-                        )}
-                      </div>
-                    </div>
+                      </DialogButton>
+                    </Focusable>
                   )}
 
                   {post.title && (
@@ -453,6 +529,34 @@ export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProp
                             objectFit: "cover",
                           }}
                         />
+                      )}
+                      {steamLinks.length > 0 && (
+                        <Focusable
+                          style={{ display: "flex", flexDirection: "column", gap: 4, width: "100%" }}
+                        >
+                          {steamLinks.map((link) => (
+                            <DialogButton
+                              key={`${link.kind}:${link.id}`}
+                              onClick={() => openInSteamDeckStore(link.storeUrl, link.appId)}
+                              style={{
+                                width: "100%",
+                                padding: "7px 9px",
+                                borderRadius: 6,
+                                border: `1px solid ${alvaTheme.brand}`,
+                                background: alvaTheme.brandDark,
+                                color: alvaTheme.text,
+                                fontSize: 11,
+                                fontWeight: 700,
+                                textAlign: "left",
+                                whiteSpace: "nowrap",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                              }}
+                            >
+                              {t("social.openInSteamStore", { title: link.label })}
+                            </DialogButton>
+                          ))}
+                        </Focusable>
                       )}
                     </>
                   )}

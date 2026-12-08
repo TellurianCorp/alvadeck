@@ -10,7 +10,13 @@ import {
   buildBrandedQrModel,
   buildGamerCardUrl,
 } from "../components/BrandedQR";
-import { extractFirstImageUrl, formatPlaytime, stripHtml, truncateText } from "./text";
+import {
+  extractFirstImageUrl,
+  extractSteamStoreLinks,
+  formatPlaytime,
+  stripHtml,
+  truncateText,
+} from "./text";
 
 describe("text utilities", () => {
   it("strips HTML and decodes basic entities", () => {
@@ -37,6 +43,44 @@ describe("text utilities", () => {
     expect(formatPlaytime(2, 15)).toBe("2h 15m");
     expect(formatPlaytime(0, 45)).toBe("45m");
     expect(formatPlaytime(10, 0)).toBe("10h");
+  });
+
+  it("extracts and normalizes Steam Store links from HTML and bare URLs", () => {
+    const html = `
+      <p>Olha esse jogo: <a href="https://store.steampowered.com/app/2379780/Balatro/">Balatro</a></p>
+      <p>E também https://s.team/a/1145360 e https://store.steampowered.com/app/1145360/Hades_II/!</p>
+      <p>https://steamcommunity.com/app/413150 e https://store.steampowered.com/bundle/1234/Mega_Pack/</p>
+    `;
+    const links = extractSteamStoreLinks(html);
+    expect(links).toEqual([
+      {
+        kind: "app",
+        id: "2379780",
+        appId: 2379780,
+        label: "Balatro",
+        storeUrl: "https://store.steampowered.com/app/2379780/",
+      },
+      {
+        kind: "app",
+        id: "1145360",
+        appId: 1145360,
+        label: "Hades II",
+        storeUrl: "https://store.steampowered.com/app/1145360/",
+      },
+      {
+        kind: "app",
+        id: "413150",
+        appId: 413150,
+        label: "Steam App 413150",
+        storeUrl: "https://store.steampowered.com/app/413150/",
+      },
+      {
+        kind: "bundle",
+        id: "1234",
+        label: "Mega Pack",
+        storeUrl: "https://store.steampowered.com/bundle/1234/",
+      },
+    ]);
   });
 });
 

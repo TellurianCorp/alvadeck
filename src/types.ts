@@ -180,6 +180,7 @@ export interface TimelinePost {
   created_at?: string;
   liked?: boolean;
   likes_count?: number;
+  shared_post?: TimelinePost;
 }
 
 export interface GamerItem {
