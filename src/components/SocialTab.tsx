@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
-import { ButtonItem, Focusable, PanelSection, PanelSectionRow, ToggleField } from "@decky/ui";
+import {
+  ButtonItem,
+  DialogButton,
+  Focusable,
+  PanelSection,
+  PanelSectionRow,
+  ToggleField,
+} from "@decky/ui";
 import { AlvaDeckError, backend } from "../api/rpc";
+import { isCacheFresh, socialCache } from "../cache/socialCache";
 import { alvaTheme } from "../theme";
 import type { GamerItem, NotificationItem, TimelinePost } from "../types";
 import {
@@ -20,67 +28,132 @@ interface SocialTabProps {
 type SocialSubTab = "feed" | "gamers" | "notifications";
 
 const KNOWN_CHECKIN_STATUSES = new Set(["playing", "played", "finished", "replaying", "dropped"]);
+const PREVIEW_CHAR_LIMIT = 180;
 
 export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProps) {
   const [subTab, setSubTab] = useState<SocialSubTab>("feed");
-  const [posts, setPosts] = useState<TimelinePost[]>([]);
-  const [gamers, setGamers] = useState<GamerItem[]>([]);
+  const [posts, setPosts] = useState<TimelinePost[]>(() => socialCache.getFeed()?.items ?? []);
   const [onlineOnly, setOnlineOnly] = useState<boolean>(false);
-  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [gamers, setGamers] = useState<GamerItem[]>(() => socialCache.getGamers(false)?.items ?? []);
+  const [notifications, setNotifications] = useState<NotificationItem[]>(
+    () => socialCache.getNotifications()?.items ?? [],
+  );
+  const [expandedPosts, setExpandedPosts] = useState<Record<string, boolean>>({});
+  const [revealedSpoilers, setRevealedSpoilers] = useState<Record<string, boolean>>({});
+  const [likingIds, setLikingIds] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string>("");
 
-  const loadFeed = useCallback(async () => {
-    setLoading(true);
-    setErrorMsg("");
-    try {
-      const res = await backend.getHomeTimeline(1, 12);
-      setPosts(res.items ?? []);
-    } catch (err) {
-      setErrorMsg(err instanceof AlvaDeckError ? err.message : t("common.errorGeneric"));
-    } finally {
-      setLoading(false);
-    }
-  }, [t]);
-
-  const loadGamers = useCallback(async () => {
-    setLoading(true);
-    setErrorMsg("");
-    try {
-      const res = await backend.listGamers(onlineOnly, 1, 30);
-      setGamers(res.items ?? []);
-    } catch (err) {
-      setErrorMsg(err instanceof AlvaDeckError ? err.message : t("common.errorGeneric"));
-    } finally {
-      setLoading(false);
-    }
-  }, [onlineOnly, t]);
-
-  const loadNotifications = useCallback(async () => {
-    setLoading(true);
-    setErrorMsg("");
-    try {
-      const res = await backend.listNotifications(1, 20);
-      setNotifications(res.items ?? []);
-      if (typeof res.unread === "number") {
-        onUnreadCountChange(res.unread);
+  const loadFeed = useCallback(
+    async (force = false) => {
+      const cached = socialCache.getFeed();
+      if (cached) {
+        setPosts(cached.items);
+        if (!force && isCacheFresh(cached.updatedAt)) {
+          return;
+        }
       }
-    } catch (err) {
-      setErrorMsg(err instanceof AlvaDeckError ? err.message : t("common.errorGeneric"));
-    } finally {
-      setLoading(false);
-    }
-  }, [onUnreadCountChange, t]);
+      setLoading(true);
+      setErrorMsg("");
+      try {
+        const res = await backend.getHomeTimeline(1, 12);
+        const items = res.items ?? [];
+        socialCache.setFeed(items);
+        setPosts(items);
+      } catch (err) {
+        setErrorMsg(err instanceof AlvaDeckError ? err.message : t("common.errorGeneric"));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [t],
+  );
+
+  const loadGamers = useCallback(
+    async (force = false) => {
+      const cached = socialCache.getGamers(onlineOnly);
+      if (cached) {
+        setGamers(cached.items);
+        if (!force && isCacheFresh(cached.updatedAt)) {
+          return;
+        }
+      }
+      setLoading(true);
+      setErrorMsg("");
+      try {
+        const res = await backend.listGamers(onlineOnly, 1, 30);
+        const items = res.items ?? [];
+        socialCache.setGamers(items, onlineOnly);
+        setGamers(items);
+      } catch (err) {
+        setErrorMsg(err instanceof AlvaDeckError ? err.message : t("common.errorGeneric"));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [onlineOnly, t],
+  );
+
+  const loadNotifications = useCallback(
+    async (force = false) => {
+      const cached = socialCache.getNotifications();
+      if (cached) {
+        setNotifications(cached.items);
+        if (typeof cached.unread === "number") {
+          onUnreadCountChange(cached.unread);
+        }
+        if (!force && isCacheFresh(cached.updatedAt)) {
+          return;
+        }
+      }
+      setLoading(true);
+      setErrorMsg("");
+      try {
+        const res = await backend.listNotifications(1, 20);
+        const items = res.items ?? [];
+        socialCache.setNotifications(items, res.unread);
+        setNotifications(items);
+        if (typeof res.unread === "number") {
+          onUnreadCountChange(res.unread);
+        }
+      } catch (err) {
+        setErrorMsg(err instanceof AlvaDeckError ? err.message : t("common.errorGeneric"));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [onUnreadCountChange, t],
+  );
 
   useEffect(() => {
-    if (subTab === "feed") void loadFeed();
-    else if (subTab === "gamers") void loadGamers();
-    else void loadNotifications();
+    if (subTab === "feed") void loadFeed(false);
+    else if (subTab === "gamers") void loadGamers(false);
+    else void loadNotifications(false);
   }, [subTab, loadFeed, loadGamers, loadNotifications]);
 
   const handleToggleLike = async (post: TimelinePost) => {
     const postId = post.post_id || post.id;
-    if (!postId) return;
+    if (!postId || likingIds[postId]) return;
+
+    const prevLiked = Boolean(post.liked);
+    const prevCount = post.likes_count;
+    const optimisticCount =
+      typeof prevCount === "number" ? Math.max(0, prevCount + (prevLiked ? -1 : 1)) : prevCount;
+
+    setLikingIds((prev) => ({ ...prev, [postId]: true }));
+    setPosts((prev) =>
+      prev.map((p) =>
+        (p.post_id || p.id) === postId
+          ? { ...p, liked: !prevLiked, likes_count: optimisticCount }
+          : p,
+      ),
+    );
+    socialCache.updateFeedPost(postId, (p) => ({
+      ...p,
+      liked: !prevLiked,
+      likes_count: optimisticCount,
+    }));
+
     try {
       const res = await backend.toggleLike("post", postId);
       setPosts((prev) =>
@@ -88,8 +161,29 @@ export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProp
           (p.post_id || p.id) === postId ? { ...p, liked: res.liked, likes_count: res.count } : p,
         ),
       );
+      socialCache.updateFeedPost(postId, (p) => ({
+        ...p,
+        liked: res.liked,
+        likes_count: res.count,
+      }));
     } catch {
-      /* ignore transient error */
+      // Roll back optimistic toggle on failure
+      setPosts((prev) =>
+        prev.map((p) =>
+          (p.post_id || p.id) === postId ? { ...p, liked: prevLiked, likes_count: prevCount } : p,
+        ),
+      );
+      socialCache.updateFeedPost(postId, (p) => ({
+        ...p,
+        liked: prevLiked,
+        likes_count: prevCount,
+      }));
+    } finally {
+      setLikingIds((prev) => {
+        const next = { ...prev };
+        delete next[postId];
+        return next;
+      });
     }
   };
 
@@ -97,6 +191,7 @@ export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProp
     if (notif.is_read) return;
     try {
       await backend.markNotificationRead(notif.id);
+      socialCache.markNotificationRead(notif.id);
       setNotifications((prev) => prev.map((n) => (n.id === notif.id ? { ...n, is_read: true } : n)));
       onUnreadCountChange(Math.max(0, unreadCount - 1));
     } catch {
@@ -107,6 +202,7 @@ export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProp
   const handleMarkAllRead = async () => {
     try {
       await backend.markAllNotificationsRead();
+      socialCache.markAllNotificationsRead();
       setNotifications((prev) => prev.map((n) => ({ ...n, is_read: true })));
       onUnreadCountChange(0);
     } catch {
@@ -116,6 +212,7 @@ export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProp
 
   const pillStyle = (active: boolean) => ({
     flex: 1,
+    minWidth: 0,
     padding: "6px 6px",
     borderRadius: 6,
     border: `1px solid ${active ? alvaTheme.brand : alvaTheme.border}`,
@@ -123,7 +220,19 @@ export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProp
     color: alvaTheme.text,
     fontSize: 11,
     fontWeight: 600,
-    cursor: "pointer",
+    textAlign: "center" as const,
+  });
+
+  const actionBtnStyle = (active = false) => ({
+    flex: 1,
+    minWidth: 0,
+    padding: "7px 8px",
+    borderRadius: 6,
+    border: `1px solid ${active ? alvaTheme.brand : alvaTheme.border}`,
+    background: active ? alvaTheme.brandDark : alvaTheme.surface2,
+    color: alvaTheme.text,
+    fontSize: 11,
+    fontWeight: 600,
     textAlign: "center" as const,
   });
 
@@ -131,20 +240,19 @@ export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProp
     <PanelSection>
       <PanelSectionRow>
         <Focusable style={{ display: "flex", gap: 6, width: "100%" }} flow-children="horizontal">
-          <button type="button" style={pillStyle(subTab === "feed")} onClick={() => setSubTab("feed")}>
+          <DialogButton style={pillStyle(subTab === "feed")} onClick={() => setSubTab("feed")}>
             {t("social.feed")}
-          </button>
-          <button type="button" style={pillStyle(subTab === "gamers")} onClick={() => setSubTab("gamers")}>
+          </DialogButton>
+          <DialogButton style={pillStyle(subTab === "gamers")} onClick={() => setSubTab("gamers")}>
             {t("social.gamers")}
-          </button>
-          <button
-            type="button"
+          </DialogButton>
+          <DialogButton
             style={pillStyle(subTab === "notifications")}
             onClick={() => setSubTab("notifications")}
           >
             {t("social.notifications")}
             {unreadCount > 0 ? ` (${unreadCount})` : ""}
-          </button>
+          </DialogButton>
         </Focusable>
       </PanelSectionRow>
 
@@ -157,7 +265,7 @@ export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProp
       {subTab === "feed" && (
         <>
           <PanelSectionRow>
-            <ButtonItem layout="below" disabled={loading} onClick={() => void loadFeed()}>
+            <ButtonItem layout="below" disabled={loading} onClick={() => void loadFeed(true)}>
               {loading ? t("common.loading") : t("social.refresh")}
             </ButtonItem>
           </PanelSectionRow>
@@ -178,9 +286,13 @@ export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProp
               "Gamer";
             const avatarUrl = post.actor_avatar_url || post.avatar_url || "";
             const rawHtml = post.summary || post.content || "";
-            const body = truncateText(stripHtml(rawHtml), 180);
+            const fullBody = stripHtml(rawHtml);
+            const isLong = fullBody.length > PREVIEW_CHAR_LIMIT;
+            const isExpanded = Boolean(expandedPosts[postId]);
+            const displayedBody = isExpanded ? fullBody : truncateText(fullBody, PREVIEW_CHAR_LIMIT);
+            const isSpoilerHidden = Boolean(post.is_spoiler && !revealedSpoilers[postId]);
             const postImage =
-              !post.is_spoiler && !post.is_nsfw
+              !isSpoilerHidden && !post.is_nsfw
                 ? post.image_url || extractFirstImageUrl(rawHtml)
                 : null;
             const checkInStatusLabel =
@@ -190,10 +302,8 @@ export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProp
             const checkInPlaytime = formatPlaytime(0, post.checkin_playtime_min);
             const likeLabel =
               typeof post.likes_count === "number"
-                ? `${post.liked ? t("social.liked") : t("social.like")} (${post.likes_count})`
-                : post.liked
-                  ? t("social.liked")
-                  : t("social.like");
+                ? `${post.liked ? "♥" : "♡"} ${post.liked ? t("social.liked") : t("social.like")} (${post.likes_count})`
+                : `${post.liked ? "♥" : "♡"} ${post.liked ? t("social.liked") : t("social.like")}`;
 
             return (
               <PanelSectionRow key={postId}>
@@ -313,15 +423,23 @@ export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProp
                     </div>
                   )}
 
-                  {post.is_spoiler ? (
+                  {isSpoilerHidden ? (
                     <div style={{ fontSize: 11, color: alvaTheme.accent, fontStyle: "italic" }}>
                       {t("social.spoilerHidden")}
                     </div>
                   ) : (
                     <>
-                      {body && (
-                        <div style={{ fontSize: 12, color: alvaTheme.textDim, lineHeight: 1.35 }}>
-                          {body}
+                      {displayedBody && (
+                        <div
+                          style={{
+                            fontSize: 12,
+                            color: alvaTheme.textDim,
+                            lineHeight: 1.4,
+                            whiteSpace: "pre-wrap",
+                            wordBreak: "break-word",
+                          }}
+                        >
+                          {displayedBody}
                         </div>
                       )}
                       {postImage && (
@@ -330,7 +448,7 @@ export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProp
                           alt=""
                           style={{
                             width: "100%",
-                            maxHeight: 130,
+                            maxHeight: isExpanded ? 240 : 130,
                             borderRadius: 6,
                             objectFit: "cover",
                           }}
@@ -339,9 +457,40 @@ export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProp
                     </>
                   )}
 
-                  <ButtonItem layout="below" onClick={() => void handleToggleLike(post)}>
-                    {likeLabel}
-                  </ButtonItem>
+                  <Focusable
+                    style={{ display: "flex", gap: 6, width: "100%", marginTop: 2 }}
+                    flow-children="horizontal"
+                  >
+                    <DialogButton
+                      style={actionBtnStyle(Boolean(post.liked))}
+                      disabled={Boolean(likingIds[postId])}
+                      onClick={() => void handleToggleLike(post)}
+                    >
+                      {likeLabel}
+                    </DialogButton>
+
+                    {isSpoilerHidden && (
+                      <DialogButton
+                        style={actionBtnStyle(false)}
+                        onClick={() =>
+                          setRevealedSpoilers((prev) => ({ ...prev, [postId]: true }))
+                        }
+                      >
+                        {t("social.revealSpoiler")}
+                      </DialogButton>
+                    )}
+
+                    {!isSpoilerHidden && isLong && (
+                      <DialogButton
+                        style={actionBtnStyle(isExpanded)}
+                        onClick={() =>
+                          setExpandedPosts((prev) => ({ ...prev, [postId]: !prev[postId] }))
+                        }
+                      >
+                        {isExpanded ? t("social.showLess") : t("social.readMore")}
+                      </DialogButton>
+                    )}
+                  </Focusable>
                 </div>
               </PanelSectionRow>
             );
@@ -357,6 +506,11 @@ export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProp
               checked={onlineOnly}
               onChange={(val) => setOnlineOnly(val)}
             />
+          </PanelSectionRow>
+          <PanelSectionRow>
+            <ButtonItem layout="below" disabled={loading} onClick={() => void loadGamers(true)}>
+              {loading ? t("common.loading") : t("social.refresh")}
+            </ButtonItem>
           </PanelSectionRow>
 
           {!loading && gamers.length === 0 && (
@@ -411,6 +565,11 @@ export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProp
 
       {subTab === "notifications" && (
         <>
+          <PanelSectionRow>
+            <ButtonItem layout="below" disabled={loading} onClick={() => void loadNotifications(true)}>
+              {loading ? t("common.loading") : t("social.refresh")}
+            </ButtonItem>
+          </PanelSectionRow>
           {unreadCount > 0 && (
             <PanelSectionRow>
               <ButtonItem layout="below" onClick={() => void handleMarkAllRead()}>

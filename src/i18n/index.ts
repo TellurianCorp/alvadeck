@@ -1,19 +1,40 @@
 import en from "./locales/en.json";
-import ja from "./locales/ja.json";
 import pt from "./locales/pt.json";
-import zh from "./locales/zh.json";
 import type { LanguageSetting, ResolvedLocale } from "../types";
 
-const LOCALES: Record<ResolvedLocale, Record<string, string>> = { en, pt, ja, zh };
+const LOCALES: Record<ResolvedLocale, Record<string, string>> = { en, pt };
 
-export function resolveLocale(setting: LanguageSetting = "auto", browserLang?: string): ResolvedLocale {
-  if (setting !== "auto") {
+function detectRuntimeLocale(): string {
+  try {
+    const locMgr = (
+      window as unknown as {
+        LocalizationManager?: { GetPreferredLocales?: () => string[] };
+      }
+    )?.LocalizationManager;
+    const steamLocales = locMgr?.GetPreferredLocales?.();
+    if (Array.isArray(steamLocales) && steamLocales.length > 0 && steamLocales[0]) {
+      return String(steamLocales[0]);
+    }
+  } catch {
+    /* ignore */
+  }
+  if (typeof document !== "undefined" && document.documentElement?.lang) {
+    return document.documentElement.lang;
+  }
+  if (typeof navigator !== "undefined" && navigator.language) {
+    return navigator.language;
+  }
+  return "en";
+}
+
+export function resolveLocale(setting: LanguageSetting = "auto", explicitLang?: string): ResolvedLocale {
+  if (setting === "pt" || setting === "en") {
     return setting;
   }
-  const raw = (browserLang ?? (typeof navigator !== "undefined" ? navigator.language : "en")).toLowerCase();
-  if (raw.startsWith("pt")) return "pt";
-  if (raw.startsWith("ja")) return "ja";
-  if (raw.startsWith("zh")) return "zh";
+  const raw = (explicitLang ?? detectRuntimeLocale()).toLowerCase();
+  if (raw.startsWith("pt") || raw.includes("portuguese") || raw.includes("brazilian")) {
+    return "pt";
+  }
   return "en";
 }
 

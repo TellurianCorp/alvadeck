@@ -11,7 +11,7 @@ Plugin oficial do **Decky Loader** que integra o **Alvanista** diretamente ao Ga
 - **Biblioteca & Sync**: dispara sincronização Steam + conquistas (`/platforms/sync` e `/achievements/sync-steam`), exibe estatísticas reais do histórico e permite atualizar status rapidamente.
 - **Cloud Save & RetroArch (Modo Híbrido)**: exibe quota de armazenamento, lista e revoga dispositivos Cloud Save (`/api/v1/me/save-devices`) e pareia o **RetroArch / EmuDeck** com um clique via WebDAV (criando backup automático do `retroarch.cfg`).
 - **Social no Deck**: feed da home (com curtidas reais via `/likes/status`), lista de **Gamers** online/conectados e central de notificações com contador de não lidas.
-- **i18n completo**: `pt`, `en`, `ja` e `zh`.
+- **i18n**: Português (`pt`) e Inglês (`en`).
 
 ## Desenvolvimento
 

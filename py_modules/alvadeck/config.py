@@ -30,7 +30,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 
 VALID_VISIBILITIES = {"public", "friends", "private"}
 VALID_TARGETS = {"gamelog", "timeline"}
-VALID_LANGUAGES = {"auto", "pt", "en", "ja", "zh"}
+VALID_LANGUAGES = {"auto", "pt", "en"}
 
 
 def _atomic_write_text(path: Path, content: str, private: bool = False) -> None:

@@ -1,7 +1,7 @@
 export type Visibility = "public" | "friends" | "private";
 export type ScreenshotTarget = "gamelog" | "timeline";
-export type LanguageSetting = "auto" | "pt" | "en" | "ja" | "zh";
-export type ResolvedLocale = "pt" | "en" | "ja" | "zh";
+export type LanguageSetting = "auto" | "pt" | "en";
+export type ResolvedLocale = "pt" | "en";
 
 export type CheckInStatus = "playing" | "played" | "finished" | "replaying" | "dropped";
 export type HistoryStatus =

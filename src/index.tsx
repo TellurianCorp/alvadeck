@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { definePlugin } from "@decky/api";
-import { Focusable, PanelSection, PanelSectionRow, staticClasses } from "@decky/ui";
+import { DialogButton, Focusable, PanelSection, PanelSectionRow, staticClasses } from "@decky/ui";
 import { backend } from "./api/rpc";
+import { socialCache } from "./cache/socialCache";
 import { AuthScreen } from "./components/AuthScreen";
 import { BrandSymbol } from "./components/BrandMark";
 import { NowPlayingTab } from "./components/NowPlayingTab";
@@ -41,6 +42,7 @@ function AlvaDeckApp() {
         /* ignore badge error */
       }
     } else {
+      socialCache.clear();
       setUnreadCount(0);
     }
   }, []);
@@ -118,11 +120,11 @@ function AlvaDeckApp() {
             {tabs.map((tab) => {
               const active = activeTab === tab.id;
               return (
-                <button
+                <DialogButton
                   key={tab.id}
-                  type="button"
                   onClick={() => setActiveTab(tab.id)}
                   style={{
+                    minWidth: 0,
                     padding: "6px 2px",
                     borderRadius: 6,
                     border: `1px solid ${active ? alvaTheme.brand : alvaTheme.border}`,
@@ -130,14 +132,13 @@ function AlvaDeckApp() {
                     color: alvaTheme.text,
                     fontSize: 10,
                     fontWeight: 700,
-                    cursor: "pointer",
                     whiteSpace: "nowrap",
                     overflow: "hidden",
                     textOverflow: "ellipsis",
                   }}
                 >
                   {tab.label}
-                </button>
+                </DialogButton>
               );
             })}
           </Focusable>

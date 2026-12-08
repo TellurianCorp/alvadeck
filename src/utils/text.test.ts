@@ -1,10 +1,9 @@
 import { describe, expect, it } from "vitest";
 import en from "../i18n/locales/en.json";
-import ja from "../i18n/locales/ja.json";
 import pt from "../i18n/locales/pt.json";
-import zh from "../i18n/locales/zh.json";
 import { resolveLocale, translate } from "../i18n";
 import { AlvaDeckError, unwrapRpc } from "../api/errors";
+import { isCacheFresh, socialCache } from "../cache/socialCache";
 import { extractFirstImageUrl, formatPlaytime, stripHtml, truncateText } from "./text";
 
 describe("text utilities", () => {
@@ -35,20 +34,37 @@ describe("text utilities", () => {
   });
 });
 
-describe("i18n parity", () => {
-  it("keeps identical translation keys across pt, en, ja, and zh", () => {
+describe("i18n parity (pt & en)", () => {
+  it("keeps identical translation keys across pt and en", () => {
     const enKeys = Object.keys(en).sort();
     expect(Object.keys(pt).sort()).toEqual(enKeys);
-    expect(Object.keys(ja).sort()).toEqual(enKeys);
-    expect(Object.keys(zh).sort()).toEqual(enKeys);
   });
 
-  it("interpolates placeholders and resolves locales", () => {
+  it("interpolates placeholders and resolves pt/en locales", () => {
     expect(resolveLocale("auto", "pt-BR")).toBe("pt");
-    expect(resolveLocale("auto", "ja-JP")).toBe("ja");
-    expect(resolveLocale("auto", "zh-CN")).toBe("zh");
+    expect(resolveLocale("auto", "brazilian")).toBe("pt");
+    expect(resolveLocale("auto", "en-US")).toBe("en");
     expect(resolveLocale("auto", "fr-FR")).toBe("en");
     expect(translate("pt", "now.matched", { title: "Hades" })).toBe("Vinculado no Alvanista: Hades");
+    expect(translate("en", "social.readMore")).toBe("Read more");
+    expect(translate("pt", "social.readMore")).toBe("Ler mais");
+  });
+});
+
+describe("social cache", () => {
+  it("caches feed posts, checks freshness, updates likes in place, and clears on logout", () => {
+    socialCache.clear();
+    expect(socialCache.getFeed()).toBeNull();
+
+    socialCache.setFeed([{ id: "p1", liked: false, likes_count: 2 }], 1000);
+    expect(isCacheFresh(socialCache.getFeed()?.updatedAt, 60_000, 30_000)).toBe(true);
+    expect(isCacheFresh(socialCache.getFeed()?.updatedAt, 60_000, 100_000)).toBe(false);
+
+    socialCache.updateFeedPost("p1", (p) => ({ ...p, liked: true, likes_count: 3 }));
+    expect(socialCache.getFeed()?.items[0]).toMatchObject({ liked: true, likes_count: 3 });
+
+    socialCache.clear();
+    expect(socialCache.getFeed()).toBeNull();
   });
 });
 

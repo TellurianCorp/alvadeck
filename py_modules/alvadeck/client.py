@@ -11,6 +11,7 @@ Design guarantees:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import html
 import urllib.parse
 from pathlib import Path
@@ -771,7 +772,7 @@ class AlvanistaClient:
         scores: dict[str, float] | None = None,
     ) -> Any:
         token = self._require_token()
-        lang = locale if locale in ("pt", "en", "ja", "zh") else "en"
+        lang = locale if locale in ("pt", "en") else "en"
         clean_body = body.strip()
         if not clean_body:
             raise AlvaApiError(status=400, code="empty_body", message="Review text is required")
@@ -915,28 +916,47 @@ class AlvanistaClient:
         elif isinstance(resp, list):
             posts = resp
 
-        # Fetch authoritative like state/count via GET /api/v1/likes/status
-        enriched: list[dict[str, Any]] = []
+        # Fetch authoritative like state/count in parallel via GET /api/v1/likes/status
+        normalized_posts: list[dict[str, Any]] = []
         for raw_post in posts:
             if not isinstance(raw_post, dict):
                 continue
             post = dict(raw_post)
             post.pop("like_count", None)
-            post_id = str(post.get("post_id") or post.get("id") or "")
-            if post_id:
-                try:
-                    like_status = http.request_json(
-                        "GET",
-                        "/api/v1/likes/status",
-                        token=token,
-                        query={"target_type": "post", "target_id": post_id},
-                    )
-                    if isinstance(like_status, dict):
-                        post["liked"] = bool(like_status.get("liked", False))
-                        if "count" in like_status and like_status["count"] is not None:
-                            post["likes_count"] = int(like_status["count"])
-                except AlvaApiError:
-                    pass
+            normalized_posts.append(post)
+
+        def _fetch_like(post_id: str) -> tuple[str, dict[str, Any] | None]:
+            try:
+                res = http.request_json(
+                    "GET",
+                    "/api/v1/likes/status",
+                    token=token,
+                    query={"target_type": "post", "target_id": post_id},
+                )
+                return post_id, res if isinstance(res, dict) else None
+            except AlvaApiError:
+                return post_id, None
+
+        post_ids = [
+            str(p.get("post_id") or p.get("id") or "")
+            for p in normalized_posts
+            if str(p.get("post_id") or p.get("id") or "")
+        ]
+        like_map: dict[str, dict[str, Any]] = {}
+        if post_ids:
+            with ThreadPoolExecutor(max_workers=min(6, len(post_ids))) as pool:
+                for pid, status_data in pool.map(_fetch_like, post_ids):
+                    if status_data is not None:
+                        like_map[pid] = status_data
+
+        enriched: list[dict[str, Any]] = []
+        for post in normalized_posts:
+            pid = str(post.get("post_id") or post.get("id") or "")
+            like_status = like_map.get(pid)
+            if like_status is not None:
+                post["liked"] = bool(like_status.get("liked", False))
+                if "count" in like_status and like_status["count"] is not None:
+                    post["likes_count"] = int(like_status["count"])
             enriched.append(post)
 
         return {

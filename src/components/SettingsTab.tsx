@@ -7,6 +7,7 @@ import {
   ToggleField,
 } from "@decky/ui";
 import { AlvaDeckError, backend } from "../api/rpc";
+import { socialCache } from "../cache/socialCache";
 import { alvaTheme } from "../theme";
 import type {
   LanguageSetting,
@@ -52,6 +53,7 @@ export function SettingsTab({
     setErrorMsg("");
     try {
       await backend.logout();
+      socialCache.clear();
       await onSignedOut();
     } catch (err) {
       setErrorMsg(err instanceof AlvaDeckError ? err.message : t("common.errorGeneric"));
@@ -151,8 +153,6 @@ export function SettingsTab({
               { data: "auto", label: t("settings.lang.auto") },
               { data: "pt", label: "Português" },
               { data: "en", label: "English" },
-              { data: "ja", label: "日本語" },
-              { data: "zh", label: "中文" },
             ]}
             selectedOption={settings.language}
             onChange={(opt) => void patchSetting({ language: opt.data as LanguageSetting })}
