@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-USER_AGENT = "AlvaDeck/0.1.0 (SteamDeck; DeckyLoader)"
+USER_AGENT = "AlvaDeck/1.0.0 (SteamDeck; DeckyLoader)"
 DEFAULT_TIMEOUT_SEC = 20.0
 UPLOAD_TIMEOUT_SEC = 60.0
 

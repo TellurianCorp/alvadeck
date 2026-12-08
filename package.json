@@ -1,6 +1,6 @@
 {
   "name": "alvadeck",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Alvanista integration plugin for Steam Deck (Decky Loader)",
   "type": "module",
   "private": true,

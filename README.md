@@ -1,43 +1,63 @@
 # AlvaDeck
 
-Plugin oficial do **Decky Loader** que integra o **Alvanista** diretamente ao Gaming Mode do **Steam Deck**.
+![AlvaDeck Banner](assets/store-banner.png)
 
-## Funcionalidades
+Official **Decky Loader** plugin bringing **[Alvanista](https://www.alvanista.com)** directly into **Steam Deck Gaming Mode**.
 
-- **Login via QR Code / Device Code**: escaneie o QR no celular ou abra `https://www.alvanista.com/deck-auth` e confirme o código de 8 caracteres sem precisar digitar senha no teclado virtual (com fallback para código de handoff, token de sessão ou login direto em dev).
-- **Jogando Agora & Presença ao Vivo**: detecta o jogo aberto no Steam Deck, vincula ao catálogo do Alvanista (`synced-games` + busca/mapeamento manual), atualiza presença ao vivo (`PUT /api/v1/activity/status` com `platform: "Steam Deck"`) e sincroniza automaticamente o histórico de jogo (`POST /api/v1/gamers/:id/history/upsert`, respeitando a Regra #16 — nunca altera posse/coleção).
-- **Check-in Rápido & Micro-reviews**: publique check-ins (`playing`, `played`, `finished`, `replaying`, `dropped`, comentário e flag de spoiler) e micro-reviews com nota geral direto do Quick Access Menu.
-- **Screenshots do Steam Deck**: lê as capturas locais do Steam (`userdata/<uid>/760/remote/<appid>/screenshots/`) e envia para o **Gamelog** do jogo (com opção de compartilhar na timeline) ou direto para a **Timeline** (`/uploads/image` + `/timeline`), com controle de visibilidade (`Público`, `Gamers`, `Privado`).
-- **Biblioteca & Sync**: dispara sincronização Steam + conquistas (`/platforms/sync` e `/achievements/sync-steam`), exibe estatísticas reais do histórico e permite atualizar status rapidamente.
-- **Cloud Save & RetroArch (Modo Híbrido)**: exibe quota de armazenamento, lista e revoga dispositivos Cloud Save (`/api/v1/me/save-devices`) e pareia o **RetroArch / EmuDeck** com um clique via WebDAV (criando backup automático do `retroarch.cfg`).
-- **Social no Deck**: feed da home (com curtidas reais via `/likes/status`), lista de **Gamers** online/conectados e central de notificações com contador de não lidas.
-- **i18n**: Português (`pt`) e Inglês (`en`).
+---
 
-## Desenvolvimento
+## Features / Funcionalidades
 
-### Requisitos
+- **QR / Device Code Sign-In**: Scan the QR code on your phone or visit `https://www.alvanista.com/deck-auth` and approve the 8-character code — no password typing on the on-screen keyboard.
+- **Now Playing, Live Presence & Auto Check-in**: Detects the running Steam game, matches it against Alvanista's catalog (`synced-games` + manual search/mapping), updates live presence (`Playing on Steam Deck`), syncs play history (`history/upsert` — never touches collection ownership), and optionally posts an automatic deduplicated **Check-in** after a configurable play delay (2–30 min).
+- **Quick Check-in & Micro-Reviews**: Post check-ins (`playing`, `played`, `finished`, `replaying`, `dropped` with spoiler toggle) and micro-reviews with overall score right from the Quick Access Menu.
+- **Full Gamelog Hub**:
+  - **Screenshots**: Multi-select local Steam Deck screenshots, upload to Gamelog (with Album selection & creation), or group directly inside the game's active check-in post without creating duplicate posts.
+  - **Written Notes**: Save quick Gamelog notes (`kind: "note"`) with title and visibility control.
+  - **Audio Logs**: Record voice notes directly from the Steam Deck microphone (`pw-record`/`parecord`/`arecord` + `ffmpeg` → `audiolog.ogg`, up to 15 min) and upload straight to Gamelog (`kind: "audio"`).
+  - **Local Videos**: Upload `.mp4`/`.webm`/`.mov`/`.m4v` clips via presigned uploads (`kind: "video"`), with album selection and optional timeline sharing.
+- **Library, Achievements & Hybrid Cloud Save**: Trigger Steam library & achievements sync, inspect play history stats, register your Steam Deck as a dedicated `steamdeck` Cloud Save device, and pair **RetroArch / EmuDeck** via WebDAV in one tap (with automatic `retroarch.cfg` backup).
+- **Social Feed, Gamers & Notifications**:
+  - Cached home feed with real-time Likes (`/likes/status`), spoiler reveal, Read More, and **direct Steam Deck Store deep-linking** (tap any shared Steam link or game card to open the game directly in the native Steam Deck Store).
+  - Connected **Gamers** list with live activity filter.
+  - Localized notification cards with unread counter and one-tap mark read.
+- **GamerCard Branded QR**: Share your Alvanista profile (`alvanista.com/u/<username>`) straight from Settings via the official Alvanista BrandedQR.
+- **i18n**: Portuguese (`pt`) and English (`en`).
 
-- Node.js 20+ e `pnpm`
-- Python 3.11+
+---
 
-### Comandos
+## Installation on Steam Deck (Decky Loader)
 
-```powershell
-pnpm install
+### Option 1 — Install from URL (Recommended)
+1. On your Steam Deck, open **Decky Loader** → **Settings** (gear icon) → enable **Developer Mode**.
+2. Go to **Developer** → **Install Plugin from URL**.
+3. Enter:
+   ```
+   https://github.com/TellurianCorp/alvadeck/releases/latest/download/AlvaDeck.zip
+   ```
+4. Click **Install**. AlvaDeck will appear in your Decky plugin list!
+
+### Option 2 — Install from ZIP
+Download `AlvaDeck.zip` from [GitHub Releases](https://github.com/TellurianCorp/alvadeck/releases/latest) and install it via Decky Loader → **Developer** → **Install Plugin from ZIP**.
+
+---
+
+## Development
+
+### Requirements
+- Node.js 22+ and `pnpm` 12+
+- Python 3.11+ (stdlib only — zero external Python dependencies)
+
+### Commands
+```bash
+pnpm install --frozen-lockfile
 pnpm typecheck
 pnpm test
 pnpm test:py
 pnpm build
+python scripts/package_zip.py
 ```
 
-O build gera o bundle do frontend em `dist/index.js`, pronto para o Decky Loader carregar junto com `plugin.json`, `package.json`, `main.py` e `py_modules/`.
+## License
 
-### Deploy manual no Steam Deck (via SSH)
-
-No Steam Deck (com Decky Loader instalado e SSH habilitado), copie os arquivos `plugin.json`, `package.json`, `main.py`, `dist/` e `py_modules/` para `~/homebrew/plugins/alvadeck` e reinicie o serviço `plugin_loader`:
-
-```powershell
-ssh deck@steamdeck.local "mkdir -p ~/homebrew/plugins/alvadeck"
-scp -r plugin.json package.json main.py dist py_modules deck@steamdeck.local:~/homebrew/plugins/alvadeck/
-ssh deck@steamdeck.local "sudo systemctl restart plugin_loader.service"
-```
+MIT — see [LICENSE](LICENSE).
