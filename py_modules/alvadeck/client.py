@@ -1083,8 +1083,44 @@ class AlvanistaClient:
             fields=fields,
         )
 
-        result: dict[str, Any] = {"item": item, "shared_post": None}
+        result: dict[str, Any] = {"item": item, "shared_post": None, "checkin_updated": False}
         if share_to_timeline and visibility in ("public", "friends") and isinstance(item, dict) and item.get("id"):
+            # If the user already has an active check-in (<12h) for this game,
+            # attach the screenshot inside that check-in instead of creating a duplicate post.
+            recent = self._get_recent_checkin(game_id)
+            if recent is not None:
+                uploaded = http.upload_file(
+                    "/api/v1/uploads/image",
+                    token=token,
+                    file_path=validated_file,
+                    file_field="file",
+                )
+                url = str(uploaded.get("url") or "") if isinstance(uploaded, dict) else ""
+                if url:
+                    checkin_id = recent["id"]
+                    meta = recent.get("metadata") if isinstance(recent.get("metadata"), dict) else {}
+                    existing_comment = str(recent.get("comment") or meta.get("comment") or "").strip()
+                    existing_spoiler = bool(recent.get("spoiler") or meta.get("spoiler") or False)
+                    parts: list[str] = []
+                    share_caption = (share_text or caption).strip()
+                    if share_caption:
+                        parts.append(f"<p>{html.escape(share_caption)}</p>")
+                    parts.append(f'<p><img src="{html.escape(url)}" alt="" /></p>')
+                    new_html = "".join(parts)
+                    combined = f"{existing_comment}{new_html}" if existing_comment else new_html
+                    http.request_json(
+                        "PUT",
+                        f"/api/v1/checkins/{urllib.parse.quote(str(checkin_id), safe='')}",
+                        token=token,
+                        json_body={
+                            "comment": combined,
+                            "spoiler": existing_spoiler,
+                        },
+                    )
+                    result["checkin_updated"] = True
+                    result["checkin_id"] = checkin_id
+                    return result
+
             item_id = urllib.parse.quote(str(item["id"]), safe="")
             shared = http.request_json(
                 "POST",

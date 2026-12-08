@@ -374,13 +374,14 @@ export function ScreenshotsTab({
 
       if (target === "gamelog") {
         const canShare = shareToTimeline && visibility !== "private";
+        let groupedInCheckin = false;
         for (const shot of selectedShots) {
           const info = resolvedByApp[shot.steam_appid];
           if (!info?.gameId) {
             setFeedback({ kind: "err", text: t("shots.needGameForGamelog") });
             return;
           }
-          await backend.uploadScreenshotToGamelog(
+          const res = await backend.uploadScreenshotToGamelog(
             info.gameId,
             shot.file_path,
             caption,
@@ -390,12 +391,16 @@ export function ScreenshotsTab({
             caption,
             selectedAlbumId,
           );
+          if (res.checkin_updated) {
+            groupedInCheckin = true;
+          }
         }
         setCaption("");
         setFeedback({
           kind: "ok",
-          text:
-            selectedShots.length > 1
+          text: groupedInCheckin
+            ? t("shots.uploadedGamelogCheckin", { count: selectedShots.length })
+            : selectedShots.length > 1
               ? t("shots.uploadedGamelogCount", { count: selectedShots.length })
               : canShare
                 ? t("shots.uploadedGamelogShared")

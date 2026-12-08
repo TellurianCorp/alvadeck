@@ -193,7 +193,12 @@ export const backend = {
     shareText = "",
     albumId = "",
   ) =>
-    callBackend<{ item?: { id?: string }; shared_post?: { post_id?: string } | null }>(
+    callBackend<{
+      item?: { id?: string };
+      shared_post?: { post_id?: string } | null;
+      checkin_updated?: boolean;
+      checkin_id?: string | number;
+    }>(
       "upload_screenshot_to_gamelog",
       gameId,
       filePath,

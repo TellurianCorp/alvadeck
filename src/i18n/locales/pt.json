@@ -74,6 +74,7 @@
   "shots.uploadedGamelog": "Salva no Gamelog!",
   "shots.uploadedGamelogCount": "{{count}} capturas salvas no Gamelog!",
   "shots.uploadedGamelogShared": "Salva no Gamelog e compartilhada na timeline!",
+  "shots.uploadedGamelogCheckin": "{{count}} captura(s) salva(s) no Gamelog e adicionada(s) ao check-in atual!",
   "shots.uploadedTimeline": "Publicada na timeline!",
   "shots.uploadedCheckinUpdated": "{{count}} captura(s) adicionada(s) ao check-in atual!",
   "shots.uploadedCheckinCreated": "Check-in criado com {{count}} captura(s)!",

@@ -563,6 +563,21 @@ class TestAlvaDeckBackend(unittest.TestCase):
                 self.assertIn("More action", put_body["comment"])
                 self.assertTrue(put_body["spoiler"])
 
+                # 2b. Gamelog upload with share_to_timeline=True ALSO groups into active check-in
+                gl_grouped = client.upload_screenshot_to_gamelog(
+                    game_id="game_hades",
+                    file_path=str(img1),
+                    caption="From Gamelog",
+                    visibility="public",
+                    share_to_timeline=True,
+                )
+                self.assertTrue(gl_grouped["checkin_updated"])
+                self.assertIsNone(gl_grouped["shared_post"])
+                put_gl = [r for r in srv.requests if r.method == "PUT" and r.path == "/api/v1/checkins/chk_100"][-1]
+                put_gl_body = json.loads(put_gl.body.decode("utf-8"))
+                self.assertIn("From Gamelog", put_gl_body["comment"])
+                self.assertIn("shot_4.webp", put_gl_body["comment"])
+
                 # 3. Gamelog Albums: list + create
                 albums = client.list_gamelog_albums("game_hades")
                 self.assertEqual(len(albums), 1)

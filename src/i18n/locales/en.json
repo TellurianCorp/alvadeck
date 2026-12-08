@@ -74,6 +74,7 @@
   "shots.uploadedGamelog": "Saved to Gamelog!",
   "shots.uploadedGamelogCount": "{{count}} screenshots saved to Gamelog!",
   "shots.uploadedGamelogShared": "Saved to Gamelog and shared to timeline!",
+  "shots.uploadedGamelogCheckin": "Saved {{count}} screenshot(s) to Gamelog and added to active check-in!",
   "shots.uploadedTimeline": "Published to timeline!",
   "shots.uploadedCheckinUpdated": "Added {{count}} screenshot(s) to your active check-in!",
   "shots.uploadedCheckinCreated": "Check-in created with {{count}} screenshot(s)!",
