@@ -15,7 +15,8 @@ import {
   resolveSteamAppTitle,
 } from "../steam/storeNav";
 import { alvaTheme } from "../theme";
-import type { GamerItem, NotificationItem, TimelinePost } from "../types";
+import type { GamerItem, NotificationItem, ResolvedLocale, TimelinePost } from "../types";
+import { formatNotification } from "../utils/notifications";
 import {
   extractFirstImageUrl,
   extractSteamStoreLinks,
@@ -27,6 +28,7 @@ import {
 
 interface SocialTabProps {
   t: (key: string, params?: Record<string, string | number>) => string;
+  locale: ResolvedLocale;
   unreadCount: number;
   onUnreadCountChange: (count: number) => void;
 }
@@ -36,7 +38,7 @@ type SocialSubTab = "feed" | "gamers" | "notifications";
 const KNOWN_CHECKIN_STATUSES = new Set(["playing", "played", "finished", "replaying", "dropped"]);
 const PREVIEW_CHAR_LIMIT = 180;
 
-export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProps) {
+export function SocialTab({ t, locale, unreadCount, onUnreadCountChange }: SocialTabProps) {
   const [subTab, setSubTab] = useState<SocialSubTab>("feed");
   const [posts, setPosts] = useState<TimelinePost[]>(() => socialCache.getFeed()?.items ?? []);
   const [onlineOnly, setOnlineOnly] = useState<boolean>(false);
@@ -690,17 +692,117 @@ export function SocialTab({ t, unreadCount, onUnreadCountChange }: SocialTabProp
             </PanelSectionRow>
           )}
 
-          {notifications.map((n) => (
-            <PanelSectionRow key={n.id}>
-              <ButtonItem
-                layout="below"
-                description={truncateText(n.body || formatShortDate(n.created_at), 90)}
-                onClick={() => void handleMarkRead(n)}
-              >
-                {n.is_read ? n.title : `● ${n.title}`}
-              </ButtonItem>
-            </PanelSectionRow>
-          ))}
+          {notifications.map((n) => {
+            const { headline, preview } = formatNotification(n, t, locale);
+            const dateLabel = formatShortDate(n.created_at);
+            return (
+              <PanelSectionRow key={n.id}>
+                <Focusable style={{ width: "100%" }}>
+                  <DialogButton
+                    onClick={() => void handleMarkRead(n)}
+                    style={{
+                      width: "100%",
+                      background: n.is_read ? alvaTheme.surface : alvaTheme.surface2,
+                      borderRadius: 8,
+                      padding: "8px 10px",
+                      border: `1px solid ${n.is_read ? alvaTheme.border : alvaTheme.brand}`,
+                      borderLeft: `3px solid ${n.is_read ? alvaTheme.border : alvaTheme.brand}`,
+                      textAlign: "left",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 5,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "flex-start",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        width: "100%",
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "flex-start",
+                          gap: 6,
+                          minWidth: 0,
+                          flex: 1,
+                        }}
+                      >
+                        {!n.is_read && (
+                          <span
+                            style={{
+                              width: 7,
+                              height: 7,
+                              borderRadius: "50%",
+                              background: alvaTheme.brandLight,
+                              marginTop: 5,
+                              flexShrink: 0,
+                            }}
+                          />
+                        )}
+                        {n.actor_avatar_url && (
+                          <img
+                            src={n.actor_avatar_url}
+                            alt=""
+                            style={{
+                              width: 18,
+                              height: 18,
+                              borderRadius: "50%",
+                              objectFit: "cover",
+                              marginTop: 1,
+                              flexShrink: 0,
+                            }}
+                          />
+                        )}
+                        <span
+                          style={{
+                            fontSize: 12,
+                            fontWeight: n.is_read ? 500 : 700,
+                            color: n.is_read ? alvaTheme.textDim : alvaTheme.text,
+                            lineHeight: 1.35,
+                            whiteSpace: "normal",
+                            wordBreak: "break-word",
+                          }}
+                        >
+                          {headline}
+                        </span>
+                      </div>
+                      {dateLabel && (
+                        <span
+                          style={{
+                            fontSize: 10,
+                            color: alvaTheme.textMuted,
+                            flexShrink: 0,
+                            marginTop: 2,
+                          }}
+                        >
+                          {dateLabel}
+                        </span>
+                      )}
+                    </div>
+
+                    {preview && (
+                      <div
+                        style={{
+                          fontSize: 11,
+                          color: alvaTheme.textMuted,
+                          lineHeight: 1.35,
+                          whiteSpace: "normal",
+                          wordBreak: "break-word",
+                          paddingLeft: n.is_read ? 0 : 13,
+                        }}
+                      >
+                        {truncateText(preview, 110)}
+                      </div>
+                    )}
+                  </DialogButton>
+                </Focusable>
+              </PanelSectionRow>
+            );
+          })}
         </>
       )}
     </PanelSection>

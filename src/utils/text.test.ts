@@ -10,6 +10,7 @@ import {
   buildBrandedQrModel,
   buildGamerCardUrl,
 } from "../components/BrandedQR";
+import { formatNotification, looksLikeI18nKey } from "./notifications";
 import {
   extractFirstImageUrl,
   extractSteamStoreLinks,
@@ -144,5 +145,82 @@ describe("BrandedQR GamerCard (spec D11)", () => {
     // Center module cell must be excavated (never drawn at exact center coordinate)
     const centerCoord = Math.floor(model.total / 2);
     expect(model.pathD).not.toContain(`M${centerCoord} ${centerCoord}h`);
+  });
+});
+
+describe("notification formatting", () => {
+  const tPt = (key: string, params?: Record<string, string | number>) => translate("pt", key, params);
+  const tEn = (key: string, params?: Record<string, string | number>) => translate("en", key, params);
+
+  it("never leaks raw dotted i18n keys like notification.social.reply.title", () => {
+    expect(looksLikeI18nKey("notification.social.reply.title")).toBe(true);
+    expect(looksLikeI18nKey("notificacao.social.reply.title")).toBe(true);
+    expect(looksLikeI18nKey("Nova resposta no post")).toBe(false);
+
+    const formattedPt = formatNotification(
+      {
+        id: "n1",
+        type: "social.reply",
+        title: "notification.social.reply.title",
+        body: "<p>Concordo totalmente!</p>",
+        actor_username: "Thiones",
+        is_read: false,
+        created_at: "2026-12-08T00:00:00Z",
+      },
+      tPt,
+      "pt",
+    );
+    expect(formattedPt.headline).toBe("@Thiones respondeu ao seu comentário");
+    expect(formattedPt.preview).toBe("Concordo totalmente!");
+
+    const formattedEn = formatNotification(
+      {
+        id: "n2",
+        type: "unknown.future_event",
+        title: "notification.unknown.future_event.title",
+        body: "Some detail",
+        actor_username: "Alice",
+        is_read: true,
+        created_at: "2026-12-08T00:00:00Z",
+      },
+      tEn,
+      "en",
+    );
+    expect(formattedEn.headline).toBe("@Alice sent you a notification");
+    expect(formattedEn.preview).toBe("Some detail");
+  });
+
+  it("formats badge and comment reaction notifications with payload data", () => {
+    const badge = formatNotification(
+      {
+        id: "n3",
+        type: "sync.achievement_unlocked",
+        title: "notification.sync.achievement_unlocked.title",
+        body: "Fallback",
+        data: { names: { pt: "Veterano do Deck", en: "Deck Veteran" } },
+        is_read: false,
+        created_at: "2026-12-08T00:00:00Z",
+      },
+      tPt,
+      "pt",
+    );
+    expect(badge.headline).toBe("Insígnia desbloqueada: Veterano do Deck");
+
+    const reaction = formatNotification(
+      {
+        id: "n4",
+        type: "social.comment_reaction",
+        title: "notification.social.comment_reaction.title",
+        body: "Boa dica!",
+        actor_username: "Bob",
+        data: { emoji: "🔥" },
+        is_read: false,
+        created_at: "2026-12-08T00:00:00Z",
+      },
+      tPt,
+      "pt",
+    );
+    expect(reaction.headline).toBe("@Bob reagiu 🔥 ao seu comentário");
+    expect(reaction.preview).toBe("Boa dica!");
   });
 });

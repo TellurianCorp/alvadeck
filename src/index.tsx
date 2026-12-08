@@ -170,6 +170,7 @@ function AlvaDeckApp() {
       {activeTab === "social" && (
         <SocialTab
           t={t}
+          locale={locale}
           unreadCount={unreadCount}
           onUnreadCountChange={setUnreadCount}
         />
