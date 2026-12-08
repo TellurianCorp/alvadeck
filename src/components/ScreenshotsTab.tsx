@@ -26,6 +26,32 @@ interface ScreenshotsTabProps {
   matchedGame: ResolvedGame | null;
 }
 
+function shotGameId(
+  shot: LocalScreenshot,
+  runningApp: RunningSteamApp | null,
+  matchedGame: ResolvedGame | null,
+): string {
+  if (shot.game_id) return shot.game_id;
+  if (matchedGame?.game_id && runningApp && shot.steam_appid === runningApp.appid) {
+    return matchedGame.game_id;
+  }
+  return "";
+}
+
+function steamClientDisplayName(steamAppId: string): string | null {
+  try {
+    const store = (
+      window as unknown as {
+        appStore?: { GetAppOverviewByAppID?: (id: number) => { display_name?: string } | null };
+      }
+    ).appStore;
+    const overview = store?.GetAppOverviewByAppID?.(Number(steamAppId));
+    return overview?.display_name?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 export function ScreenshotsTab({ t, settings, runningApp, matchedGame }: ScreenshotsTabProps) {
   const [filterCurrent, setFilterCurrent] = useState<boolean>(Boolean(runningApp));
   const [shots, setShots] = useState<LocalScreenshot[]>([]);
@@ -47,7 +73,16 @@ export function ScreenshotsTab({ t, settings, runningApp, matchedGame }: Screens
     setFeedback(null);
     try {
       const appFilter = filterCurrent && runningApp ? runningApp.appid : "";
-      const list = await backend.listLocalScreenshots(appFilter, 20);
+      const rawList = await backend.listLocalScreenshots(appFilter, 20);
+      const list = rawList.map((shot) => {
+        if (!shot.game_name || shot.game_name === `Steam App ${shot.steam_appid}`) {
+          const steamName = steamClientDisplayName(shot.steam_appid);
+          if (steamName) {
+            return { ...shot, game_name: steamName };
+          }
+        }
+        return shot;
+      });
       setShots(list);
       if (list.length > 0) {
         setSelectedId((prev) => (list.some((s) => s.id === prev) ? prev : list[0].id));
@@ -88,8 +123,8 @@ export function ScreenshotsTab({ t, settings, runningApp, matchedGame }: Screens
     setUploading(true);
     setFeedback(null);
     try {
-      let targetGameId = matchedGame?.game_id || "";
-      if (!targetGameId || (runningApp && selectedShot.steam_appid !== runningApp.appid)) {
+      let targetGameId = shotGameId(selectedShot, runningApp, matchedGame);
+      if (!targetGameId) {
         const resolved = await backend.resolveSteamGame(
           selectedShot.steam_appid,
           selectedShot.game_name,

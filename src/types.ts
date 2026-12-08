@@ -83,6 +83,7 @@ export interface LocalScreenshot {
   id: string;
   steam_appid: string;
   game_name: string;
+  game_id?: string;
   file_path: string;
   thumbnail_path: string;
   filename: string;

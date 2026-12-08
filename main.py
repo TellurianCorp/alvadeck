@@ -160,7 +160,7 @@ class Plugin:
                 steam_appid=steam_appid or None,
                 limit=limit,
             )
-            return [s.to_dict() for s in shots]
+            return self.client.enrich_screenshots([s.to_dict() for s in shots])
 
         return await self._run(_scan)
 

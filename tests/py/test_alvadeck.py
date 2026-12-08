@@ -103,17 +103,19 @@ class _MockAlvanistaServer:
         if method == "GET" and path == "/api/v1/auth/me":
             return 200, {"user_id": "uid_1", "alva_id": "alva_1", "friends_count": 12, "following_count": 5}
         if method == "GET" and path == "/api/v1/users/uid_1/gamer":
-            return 200, {"gamer_id": "gamer_1", "username": "deckplayer", "avatar_url": "https://cdn/a.webp"}
+            return 200, {"gamer_id": "gamer_1", "gamer_tag": "deckplayer", "avatar_url": "https://cdn/a.webp"}
         if method == "GET" and path.startswith("/api/v1/gamers/gamer_1/synced-games"):
             return 200, {
                 "games": [
                     {
-                        "external_id": "1145360",
-                        "matched_game_id": "game_hades",
-                        "name": "Hades",
+                        "platform_game_id": "1145360",
+                        "gamekave_game_id": "game_hades",
+                        "game_title": "Hades",
                         "cover_url": "https://cdn/hades.webp",
                     }
-                ]
+                ],
+                "page": 1,
+                "page_size": 200,
             }
         if method == "POST" and path == "/api/v1/gamers/gamer_1/history/upsert":
             return 200, {"status": "ok"}
@@ -277,11 +279,19 @@ class TestAlvaDeckBackend(unittest.TestCase):
                 self.assertTrue(polled["authenticated"])
                 self.assertEqual(tokens.load(), "tok_test_abc")
 
-                # 2. Resolve Steam AppID via synced-games
+                # 2. Resolve Steam AppID via synced-games + enrich screenshots
+                me = client.get_me(force_refresh=True)
+                self.assertEqual(me["username"], "deckplayer")
                 resolved = client.resolve_steam_game("1145360", "Hades")
                 self.assertIsNotNone(resolved)
                 assert resolved is not None
                 self.assertEqual(resolved["game_id"], "game_hades")
+
+                enriched = client.enrich_screenshots(
+                    [{"steam_appid": "1145360", "game_name": "Steam App 1145360", "game_id": ""}]
+                )
+                self.assertEqual(enriched[0]["game_name"], "Hades")
+                self.assertEqual(enriched[0]["game_id"], "game_hades")
 
                 # 3. History upsert never sends ownership and includes playtime_mode
                 client.upsert_history(

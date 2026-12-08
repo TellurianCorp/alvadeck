@@ -28,6 +28,7 @@ class LocalScreenshot:
     id: str
     steam_appid: str
     game_name: str
+    game_id: str
     file_path: str
     thumbnail_path: str
     filename: str
@@ -104,8 +105,42 @@ def parse_appmanifest(path: Path) -> InstalledSteamGame | None:
     return InstalledSteamGame(steam_appid=appid, name=name, last_played=last_played)
 
 
+def discover_library_roots(steam_roots: list[Path] | None = None) -> list[Path]:
+    """Discover all Steam library roots including SD cards listed in libraryfolders.vdf."""
+    roots = list(steam_roots if steam_roots is not None else default_steam_roots())
+    seen: set[Path] = set()
+    ordered: list[Path] = []
+
+    def _add(p: Path) -> None:
+        if not p.exists():
+            return
+        try:
+            resolved = p.resolve()
+        except OSError:
+            resolved = p
+        if resolved not in seen:
+            seen.add(resolved)
+            ordered.append(p)
+
+    for root in roots:
+        _add(root)
+        vdf = root / "steamapps" / "libraryfolders.vdf"
+        if not vdf.is_file():
+            continue
+        try:
+            text = vdf.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for match in ACF_KV_RE.finditer(text):
+            if match.group(1).lower() == "path":
+                raw_lib = match.group(2).replace("\\\\", "\\").strip()
+                if raw_lib:
+                    _add(Path(raw_lib))
+    return ordered
+
+
 def discover_installed_games(steam_roots: list[Path] | None = None) -> dict[str, InstalledSteamGame]:
-    roots = steam_roots if steam_roots is not None else default_steam_roots()
+    roots = discover_library_roots(steam_roots)
     games: dict[str, InstalledSteamGame] = {}
     for root in roots:
         steamapps = root / "steamapps"
@@ -234,6 +269,7 @@ def scan_local_screenshots(
                             id=f"{appid}:{entry.name}",
                             steam_appid=appid,
                             game_name=game_name,
+                            game_id="",
                             file_path=str(entry),
                             thumbnail_path=thumb_path,
                             filename=entry.name,

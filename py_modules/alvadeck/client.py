@@ -56,6 +56,7 @@ class AlvanistaClient:
         self.save_devices = save_devices or SaveDeviceStore(settings.dir)
         self._identity_cache: dict[str, Any] | None = None
         self._synced_steam_map: dict[str, dict[str, Any]] | None = None
+        self._appid_lookup_cache: dict[str, dict[str, Any] | None] = {}
 
     def _http(self) -> HttpClient:
         cfg = self.settings.load()
@@ -72,6 +73,7 @@ class AlvanistaClient:
     def invalidate_caches(self) -> None:
         self._identity_cache = None
         self._synced_steam_map = None
+        self._appid_lookup_cache.clear()
 
     # ── Authentication ──────────────────────────────────────────────────
 
@@ -193,7 +195,13 @@ class AlvanistaClient:
                         or gamer.get("gamer_id")
                         or ""
                     )
-                    identity["username"] = str(profile.get("username") or gamer.get("username") or "")
+                    identity["username"] = str(
+                        profile.get("username")
+                        or profile.get("gamer_tag")
+                        or gamer.get("username")
+                        or gamer.get("gamer_tag")
+                        or ""
+                    )
                     identity["avatar_url"] = str(
                         profile.get("avatar_url")
                         or profile.get("avatar")
@@ -222,34 +230,97 @@ class AlvanistaClient:
         token = self._require_token()
         gamer_id = self._require_gamer_id()
         mapping: dict[str, dict[str, Any]] = {}
+        encoded_gamer = urllib.parse.quote(gamer_id, safe="")
         try:
-            resp = self._http().request_json(
-                "GET",
-                f"/api/v1/gamers/{urllib.parse.quote(gamer_id, safe='')}/synced-games",
-                token=token,
-                query={"platform": "steam", "limit": 500},
-            )
-            items = []
-            if isinstance(resp, dict):
-                items = resp.get("games") or resp.get("items") or resp.get("synced_games") or []
-            elif isinstance(resp, list):
-                items = resp
-            for row in items:
-                if not isinstance(row, dict):
-                    continue
-                ext_id = str(row.get("external_id") or row.get("platform_game_id") or "").strip()
-                game_id = str(row.get("matched_game_id") or row.get("game_id") or "").strip()
-                if ext_id and game_id:
-                    mapping[ext_id] = {
-                        "game_id": game_id,
-                        "title": str(row.get("name") or row.get("game_title") or ""),
-                        "cover_url": str(row.get("cover_url") or row.get("game_cover_url") or ""),
-                        "source": "synced_games",
-                    }
+            for page in range(1, 15):
+                resp = self._http().request_json(
+                    "GET",
+                    f"/api/v1/gamers/{encoded_gamer}/synced-games",
+                    token=token,
+                    query={"platform": "steam", "page": page, "page_size": 200},
+                )
+                items = []
+                page_size = 200
+                if isinstance(resp, dict):
+                    items = resp.get("games") or resp.get("items") or resp.get("synced_games") or []
+                    if isinstance(resp.get("page_size"), int) and resp["page_size"] > 0:
+                        page_size = resp["page_size"]
+                elif isinstance(resp, list):
+                    items = resp
+                if not items:
+                    break
+                for row in items:
+                    if not isinstance(row, dict):
+                        continue
+                    meta = row.get("platform_metadata") if isinstance(row.get("platform_metadata"), dict) else {}
+                    ext_id = str(
+                        row.get("platform_game_id")
+                        or row.get("external_id")
+                        or meta.get("appid")
+                        or ""
+                    ).strip()
+                    game_id = str(
+                        row.get("gamekave_game_id")
+                        or row.get("matched_game_id")
+                        or row.get("game_id")
+                        or ""
+                    ).strip()
+                    title = str(row.get("game_title") or row.get("name") or "").strip()
+                    if ext_id and (game_id or title):
+                        mapping[ext_id] = {
+                            "game_id": game_id,
+                            "title": title,
+                            "cover_url": str(row.get("cover_url") or row.get("game_cover_url") or ""),
+                            "source": "synced_games",
+                        }
+                if len(items) < page_size:
+                    break
         except AlvaApiError:
             pass
         self._synced_steam_map = mapping
         return mapping
+
+    def enrich_screenshots(self, shots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Populate Alvanista game titles and game_ids on scanned Steam screenshots."""
+        if not shots:
+            return shots
+        synced: dict[str, dict[str, Any]] = {}
+        if self.is_authenticated():
+            try:
+                synced = self._load_synced_steam_map()
+            except AlvaApiError:
+                synced = {}
+
+        enriched: list[dict[str, Any]] = []
+        for raw in shots:
+            shot = dict(raw)
+            appid = str(shot.get("steam_appid") or "").strip()
+            current_name = str(shot.get("game_name") or "").strip()
+            is_placeholder = not current_name or current_name == f"Steam App {appid}"
+
+            entry = synced.get(appid)
+            if entry:
+                if entry.get("title"):
+                    shot["game_name"] = entry["title"]
+                    is_placeholder = False
+                if entry.get("game_id"):
+                    shot["game_id"] = entry["game_id"]
+
+            if appid and (is_placeholder or not shot.get("game_id")):
+                if appid not in self._appid_lookup_cache:
+                    self._appid_lookup_cache[appid] = self.resolve_steam_game(
+                        appid,
+                        "" if is_placeholder else current_name,
+                    )
+                resolved = self._appid_lookup_cache[appid]
+                if resolved:
+                    if resolved.get("title") and (is_placeholder or not shot.get("game_name")):
+                        shot["game_name"] = resolved["title"]
+                    if resolved.get("game_id") and not shot.get("game_id"):
+                        shot["game_id"] = resolved["game_id"]
+
+            enriched.append(shot)
+        return enriched
 
     def search_games(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
         q = query.strip()
@@ -302,7 +373,7 @@ class AlvanistaClient:
 
         if appid and self.is_authenticated():
             synced = self._load_synced_steam_map()
-            if appid in synced:
+            if appid in synced and synced[appid].get("game_id"):
                 return dict(synced[appid])
 
         if appid:
