@@ -83,18 +83,31 @@ def build_multipart_body(
     return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
 
 
-def guess_image_mime(path: Path) -> str:
+def guess_media_mime(path: Path) -> str:
     ext = path.suffix.lower()
-    if ext in (".jpg", ".jpeg"):
-        return "image/jpeg"
-    if ext == ".png":
-        return "image/png"
-    if ext == ".webp":
-        return "image/webp"
-    if ext == ".gif":
-        return "image/gif"
+    mapping = {
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+        ".ogg": "audio/ogg",
+        ".opus": "audio/ogg",
+        ".wav": "audio/wav",
+        ".m4a": "audio/mp4",
+        ".mp3": "audio/mpeg",
+        ".mp4": "video/mp4",
+        ".m4v": "video/mp4",
+        ".mov": "video/quicktime",
+        ".webm": "video/webm",
+    }
+    if ext in mapping:
+        return mapping[ext]
     guessed, _ = mimetypes.guess_type(str(path))
     return guessed or "application/octet-stream"
+
+
+guess_image_mime = guess_media_mime
 
 
 SYSTEM_CA_BUNDLES = (
@@ -211,6 +224,24 @@ class HttpClient:
         url = self._build_url(path)
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         return self._execute(req, timeout=timeout)
+
+    def put_raw_url(
+        self,
+        absolute_url: str,
+        *,
+        file_path: Path,
+        headers: dict[str, str] | None = None,
+        timeout: float = 180.0,
+    ) -> None:
+        """PUT raw bytes directly to a presigned storage URL (no Authorization header)."""
+        if not file_path.exists() or not file_path.is_file():
+            raise AlvaApiError(status=400, code="file_not_found", message=f"File not found: {file_path}")
+        raw_bytes = file_path.read_bytes()
+        req_headers = {"User-Agent": USER_AGENT}
+        if headers:
+            req_headers.update(headers)
+        req = urllib.request.Request(absolute_url, data=raw_bytes, headers=req_headers, method="PUT")
+        self._execute(req, timeout=timeout)
 
     def _execute(self, req: urllib.request.Request, timeout: float) -> Any:
         try:

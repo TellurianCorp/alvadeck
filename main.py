@@ -18,6 +18,7 @@ PY_MODULES_DIR = PLUGIN_DIR / "py_modules"
 if str(PY_MODULES_DIR) not in sys.path:
     sys.path.insert(0, str(PY_MODULES_DIR))
 
+from alvadeck.audio import AudioRecorder  # noqa: E402
 from alvadeck.client import AlvanistaClient  # noqa: E402
 from alvadeck.config import SaveDeviceStore, SettingsStore, TokenStore  # noqa: E402
 from alvadeck.http_client import AlvaApiError  # noqa: E402
@@ -25,6 +26,7 @@ from alvadeck.steam import (  # noqa: E402
     discover_installed_games,
     read_thumbnail_data_uri,
     scan_local_screenshots,
+    scan_local_videos,
 )
 
 T = TypeVar("T")
@@ -53,12 +55,14 @@ class Plugin:
         self.settings_store = SettingsStore(resolved_dir)
         self.token_store = TokenStore(resolved_dir)
         self.save_device_store = SaveDeviceStore(resolved_dir)
+        self.audio_recorder = AudioRecorder(resolved_dir)
         self.client = AlvanistaClient(self.settings_store, self.token_store, self.save_device_store)
 
     async def _main(self) -> None:
         _log("info", "AlvaDeck backend initialized")
 
     async def _unload(self) -> None:
+        self.audio_recorder.discard()
         _log("info", "AlvaDeck backend unloading")
 
     async def _run(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -286,7 +290,97 @@ class Plugin:
             scores=scores,
         )
 
-    # ── Screenshot Uploads ──────────────────────────────────────────────
+    # ── Gamelog (Screenshots, Notes, Audio, Videos, Albums) & Check-in Grouping ──
+
+    async def list_gamelog_albums(self, game_id: str) -> dict[str, Any]:
+        return await self._run(self.client.list_gamelog_albums, game_id)
+
+    async def create_gamelog_album(
+        self,
+        game_id: str,
+        title: str,
+        description: str = "",
+        visibility: str = "private",
+    ) -> dict[str, Any]:
+        return await self._run(
+            self.client.create_gamelog_album,
+            game_id=game_id,
+            title=title,
+            description=description,
+            visibility=visibility,
+        )
+
+    async def create_gamelog_note(
+        self,
+        game_id: str,
+        body: str,
+        title: str = "",
+        visibility: str = "private",
+    ) -> dict[str, Any]:
+        return await self._run(
+            self.client.create_gamelog_note,
+            game_id=game_id,
+            body=body,
+            title=title,
+            visibility=visibility,
+        )
+
+    async def audio_status(self) -> dict[str, Any]:
+        return await self._run(self.audio_recorder.status)
+
+    async def audio_start(self) -> dict[str, Any]:
+        return await self._run(self.audio_recorder.start)
+
+    async def audio_stop(self) -> dict[str, Any]:
+        return await self._run(self.audio_recorder.stop)
+
+    async def audio_discard(self) -> dict[str, Any]:
+        return await self._run(self.audio_recorder.discard)
+
+    async def upload_gamelog_audio(
+        self,
+        game_id: str,
+        title: str = "",
+        body: str = "",
+        visibility: str = "private",
+    ) -> dict[str, Any]:
+        def _upload() -> Any:
+            audio_path = self.audio_recorder.consume_ready_path()
+            item = self.client.upload_gamelog_audio(
+                game_id=game_id,
+                file_path=audio_path,
+                title=title,
+                body=body,
+                visibility=visibility,
+            )
+            self.audio_recorder.discard()
+            return item
+
+        return await self._run(_upload)
+
+    async def list_local_videos(self, limit: int = 20) -> dict[str, Any]:
+        return await self._run(lambda: [v.to_dict() for v in scan_local_videos(limit=limit)])
+
+    async def upload_gamelog_video(
+        self,
+        game_id: str,
+        file_path: str,
+        caption: str = "",
+        visibility: str = "private",
+        album_id: str = "",
+        taken_at: str = "",
+        share_to_timeline: bool = False,
+    ) -> dict[str, Any]:
+        return await self._run(
+            self.client.upload_gamelog_video,
+            game_id=game_id,
+            file_path=file_path,
+            caption=caption,
+            visibility=visibility,
+            album_id=album_id,
+            taken_at=taken_at,
+            share_to_timeline=share_to_timeline,
+        )
 
     async def upload_screenshot_to_gamelog(
         self,
@@ -297,6 +391,7 @@ class Plugin:
         taken_at: str = "",
         share_to_timeline: bool = False,
         share_text: str = "",
+        album_id: str = "",
     ) -> dict[str, Any]:
         return await self._run(
             self.client.upload_screenshot_to_gamelog,
@@ -304,9 +399,31 @@ class Plugin:
             file_path=file_path,
             caption=caption,
             visibility=visibility,
+            album_id=album_id,
             taken_at=taken_at,
             share_to_timeline=share_to_timeline,
             share_text=share_text,
+        )
+
+    async def upload_screenshots_to_checkin(
+        self,
+        file_paths: list[str],
+        caption: str = "",
+        visibility: str = "public",
+        game_id: str = "",
+        game_title: str = "",
+        is_spoiler: bool = False,
+        group_into_checkin: bool = True,
+    ) -> dict[str, Any]:
+        return await self._run(
+            self.client.upload_screenshots_to_checkin,
+            file_paths=file_paths,
+            caption=caption,
+            visibility=visibility,
+            game_id=game_id,
+            game_title=game_title,
+            is_spoiler=is_spoiler,
+            group_into_checkin=group_into_checkin,
         )
 
     async def upload_screenshot_to_timeline(
@@ -315,7 +432,9 @@ class Plugin:
         caption: str = "",
         visibility: str = "public",
         game_id: str = "",
+        game_title: str = "",
         is_spoiler: bool = False,
+        group_into_checkin: bool = True,
     ) -> dict[str, Any]:
         return await self._run(
             self.client.upload_screenshot_to_timeline,
@@ -323,7 +442,9 @@ class Plugin:
             caption=caption,
             visibility=visibility,
             game_id=game_id,
+            game_title=game_title,
             is_spoiler=is_spoiler,
+            group_into_checkin=group_into_checkin,
         )
 
     # ── Social (Feed, Likes, Gamers, Notifications) ─────────────────────

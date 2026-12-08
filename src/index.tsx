@@ -161,6 +161,7 @@ function AlvaDeckApp() {
           settings={session.settings}
           runningApp={runningApp}
           matchedGame={matchedGame}
+          onSelectGame={setMatchedGame}
         />
       )}
 

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -30,7 +31,9 @@ from alvadeck.steam import (  # noqa: E402
     parse_screenshot_timestamp,
     read_thumbnail_data_uri,
     scan_local_screenshots,
+    scan_local_videos,
     validate_screenshot_path,
+    validate_video_path,
 )
 
 
@@ -45,6 +48,8 @@ class _RecordedRequest:
 class _MockAlvanistaServer:
     def __init__(self) -> None:
         self.requests: list[_RecordedRequest] = []
+        self.last_checkin: dict[str, Any] | None = None
+        self.upload_counter = 0
         server_ref = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -119,12 +124,58 @@ class _MockAlvanistaServer:
             }
         if method == "POST" and path == "/api/v1/gamers/gamer_1/history/upsert":
             return 200, {"status": "ok"}
+        if method == "GET" and path == "/api/v1/gamers/gamer_1/gamelog/games/game_hades/albums":
+            return 200, {"albums": [{"id": "alb_1", "title": "Boss Fights", "item_count": 3}]}
+        if method == "POST" and path == "/api/v1/gamers/gamer_1/gamelog/games/game_hades/albums":
+            body_obj = json.loads(_body.decode("utf-8")) if _body else {}
+            return 201, {"id": "alb_new", "title": body_obj.get("title", ""), "visibility": body_obj.get("visibility", "private")}
         if method == "POST" and path == "/api/v1/gamers/gamer_1/gamelog/games/game_hades/items":
+            if _body.startswith(b"{"):
+                body_obj = json.loads(_body.decode("utf-8"))
+                return 201, {"id": "item_note_1", "kind": body_obj.get("kind", "note")}
+            if b'name="kind"\r\n\r\naudio' in _body:
+                return 201, {"id": "item_audio_1", "kind": "audio"}
             return 201, {"id": "item_99", "kind": "screenshot"}
+        if method == "POST" and path == "/api/v1/gamers/gamer_1/gamelog/games/game_hades/uploads":
+            return 200, {
+                "item_id": "item_vid_1",
+                "upload_url": f"{self.base_url}/r2-presigned/vid1.mp4",
+                "upload_headers": {"Content-Type": "video/mp4", "X-Test-Sig": "sig123"},
+            }
+        if method == "PUT" and path == "/r2-presigned/vid1.mp4":
+            return 200, {"etag": "etag123"}
+        if method == "POST" and path == "/api/v1/gamers/gamer_1/gamelog/items/item_vid_1/complete":
+            return 200, {"id": "item_vid_1", "kind": "video"}
+        if method == "POST" and path == "/api/v1/gamers/gamer_1/gamelog/items/item_vid_1/share":
+            return 201, {"post_id": "post_shared_vid_1"}
         if method == "POST" and path == "/api/v1/gamers/gamer_1/gamelog/items/item_99/share":
             return 201, {"post_id": "post_shared_1"}
         if method == "POST" and path == "/api/v1/uploads/image":
-            return 200, {"url": "https://cdn.alvanista.com/content-images/shot.webp"}
+            self.upload_counter += 1
+            suffix = "" if self.upload_counter == 1 else f"_{self.upload_counter}"
+            return 200, {"url": f"https://cdn.alvanista.com/content-images/shot{suffix}.webp"}
+        if method == "GET" and path.startswith("/api/v1/checkins/last"):
+            if self.last_checkin is None:
+                return 404, {"error": "not found"}
+            return 200, self.last_checkin
+        if method == "POST" and path == "/api/v1/checkins":
+            body_obj = json.loads(_body.decode("utf-8")) if _body else {}
+            self.last_checkin = {
+                "id": "chk_100",
+                "game_id": body_obj.get("game_id", ""),
+                "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                "metadata": {
+                    "comment": body_obj.get("comment", ""),
+                    "spoiler": bool(body_obj.get("spoiler", False)),
+                },
+            }
+            return 201, self.last_checkin
+        if method == "PUT" and path == "/api/v1/checkins/chk_100":
+            body_obj = json.loads(_body.decode("utf-8")) if _body else {}
+            if self.last_checkin is not None:
+                self.last_checkin["metadata"]["comment"] = body_obj.get("comment", "")
+                self.last_checkin["metadata"]["spoiler"] = bool(body_obj.get("spoiler", False))
+            return 200, self.last_checkin or {"id": "chk_100"}
         if method == "POST" and path == "/api/v1/timeline":
             return 201, {"post_id": "post_tl_1"}
         if method == "GET" and path.startswith("/api/v1/timeline"):
@@ -317,7 +368,9 @@ class TestAlvaDeckBackend(unittest.TestCase):
                     caption="Quick shot",
                     visibility="friends",
                     game_id="game_hades",
+                    group_into_checkin=False,
                 )
+                self.assertEqual(tl["mode"], "timeline_post")
                 self.assertEqual(tl["image_url"], "https://cdn.alvanista.com/content-images/shot.webp")
                 self.assertEqual(tl["post"]["post_id"], "post_tl_1")
 
@@ -412,6 +465,133 @@ class TestAlvaDeckBackend(unittest.TestCase):
                 # Pure rewrite preserves existing unrelated lines
                 rewritten = rewrite_retroarch_config('a = "1"\nb = "2"\n', [("b", "9"), ("c", "3")])
                 self.assertEqual(rewritten, 'a = "1"\nb = "9"\nc = "3"\n')
+        finally:
+            srv.close()
+
+    def test_checkin_grouping_and_full_gamelog_support(self) -> None:
+        srv = _MockAlvanistaServer()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                shots_dir = root / "userdata" / "123456" / "760" / "remote" / "1145360" / "screenshots"
+                shots_dir.mkdir(parents=True)
+                img1 = shots_dir / "20261207201530_1.jpg"
+                img2 = shots_dir / "20261207201600_1.jpg"
+                img3 = shots_dir / "20261207201700_1.jpg"
+                for p in (img1, img2, img3):
+                    p.write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+
+                fake_home = root / "home"
+                videos_dir = fake_home / "Videos"
+                videos_dir.mkdir(parents=True)
+                clip = videos_dir / "hades_boss.mp4"
+                clip.write_bytes(b"\x00\x00\x00\x18ftypmp42fakevideo")
+
+                outside_clip = root / "outside.mp4"
+                outside_clip.write_bytes(b"fake")
+                with self.assertRaises(AlvaApiError) as ctx:
+                    validate_video_path(str(outside_clip), home_override=fake_home)
+                self.assertEqual(ctx.exception.code, "path_not_allowed")
+
+                scanned_vids = scan_local_videos(limit=10, home_override=fake_home)
+                self.assertEqual(len(scanned_vids), 1)
+                self.assertEqual(scanned_vids[0].filename, "hades_boss.mp4")
+
+                settings = SettingsStore(tmp)
+                settings.update({"steam_userdata_dir": str(root / "userdata")})
+                tokens = TokenStore(tmp)
+                tokens.save("tok_test_abc")
+                client = AlvanistaClient(settings, tokens, api_base_url=srv.base_url)
+
+                # 1. Multi-screenshot direct post creates a check-in with BOTH images grouped
+                created = client.upload_screenshots_to_checkin(
+                    file_paths=[str(img1), str(img2)],
+                    caption="First batch",
+                    game_id="game_hades",
+                    game_title="Hades",
+                    is_spoiler=False,
+                    group_into_checkin=True,
+                )
+                self.assertEqual(created["mode"], "checkin_created")
+                self.assertEqual(len(created["image_urls"]), 2)
+                create_req = [r for r in srv.requests if r.method == "POST" and r.path == "/api/v1/checkins"][-1]
+                create_body = json.loads(create_req.body.decode("utf-8"))
+                self.assertIn("shot.webp", create_body["comment"])
+                self.assertIn("shot_2.webp", create_body["comment"])
+                self.assertIn("First batch", create_body["comment"])
+
+                # 2. Subsequent screenshot for same game appends into the SAME check-in via PUT
+                appended = client.upload_screenshots_to_checkin(
+                    file_paths=[str(img3)],
+                    caption="More action",
+                    game_id="game_hades",
+                    game_title="Hades",
+                    is_spoiler=True,
+                    group_into_checkin=True,
+                )
+                self.assertEqual(appended["mode"], "checkin_updated")
+                put_req = [r for r in srv.requests if r.method == "PUT" and r.path == "/api/v1/checkins/chk_100"][-1]
+                put_body = json.loads(put_req.body.decode("utf-8"))
+                self.assertIn("shot.webp", put_body["comment"])
+                self.assertIn("shot_2.webp", put_body["comment"])
+                self.assertIn("shot_3.webp", put_body["comment"])
+                self.assertIn("More action", put_body["comment"])
+                self.assertTrue(put_body["spoiler"])
+
+                # 3. Gamelog Albums: list + create
+                albums = client.list_gamelog_albums("game_hades")
+                self.assertEqual(len(albums), 1)
+                self.assertEqual(albums[0]["id"], "alb_1")
+                new_alb = client.create_gamelog_album(
+                    game_id="game_hades",
+                    title="Ending Run",
+                    visibility="friends",
+                )
+                self.assertEqual(new_alb["id"], "alb_new")
+
+                # 4. Gamelog Written Note
+                note = client.create_gamelog_note(
+                    game_id="game_hades",
+                    title="Build notes",
+                    body="Athena dash + Artemis crit melts bosses.",
+                    visibility="private",
+                )
+                self.assertEqual(note["id"], "item_note_1")
+                note_req = [
+                    r for r in srv.requests
+                    if r.method == "POST" and r.path.endswith("/gamelog/games/game_hades/items")
+                ][-1]
+                note_payload = json.loads(note_req.body.decode("utf-8"))
+                self.assertEqual(note_payload["kind"], "note")
+                self.assertEqual(note_payload["title"], "Build notes")
+
+                # 5. Gamelog Audio Log
+                audio_file = root / "audiolog.ogg"
+                audio_file.write_bytes(b"OggSfakeopusdata")
+                audio_res = client.upload_gamelog_audio(
+                    game_id="game_hades",
+                    file_path=audio_file,
+                    title="Voice memo",
+                    body="Post-boss thoughts",
+                    visibility="friends",
+                )
+                self.assertEqual(audio_res["id"], "item_audio_1")
+
+                # 6. Gamelog Video (3-step presigned PUT with NO Authorization header + share)
+                vid_res = client.upload_gamelog_video(
+                    game_id="game_hades",
+                    file_path=str(clip),
+                    caption="Clean clear",
+                    visibility="public",
+                    album_id="alb_new",
+                    share_to_timeline=True,
+                    home_override=fake_home,
+                )
+                self.assertEqual(vid_res["item"]["id"], "item_vid_1")
+                self.assertEqual(vid_res["shared_post"]["post_id"], "post_shared_vid_1")
+                put_r2 = [r for r in srv.requests if r.method == "PUT" and r.path == "/r2-presigned/vid1.mp4"][-1]
+                self.assertNotIn("authorization", put_r2.headers)
+                self.assertEqual(put_r2.headers.get("x-test-sig"), "sig123")
         finally:
             srv.close()
 

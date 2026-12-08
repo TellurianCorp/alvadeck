@@ -2,16 +2,20 @@ import { callable } from "@decky/api";
 import { AlvaDeckError, unwrapRpc } from "./errors";
 export { AlvaDeckError, unwrapRpc };
 import type {
+  AudioRecorderStatus,
   CheckInStatus,
+  CheckInUploadResult,
   CloudSaveOverview,
   DeviceAuthPollResponse,
   DeviceAuthStartResponse,
   GameSearchItem,
+  GamelogAlbum,
   GamerItem,
   HistoryEntry,
   HistoryStats,
   HistoryStatus,
   LocalScreenshot,
+  LocalVideoClip,
   NotificationItem,
   PluginSettings,
   ResolvedGame,
@@ -120,7 +124,52 @@ export const backend = {
     scores?: Record<string, number>,
   ) => callBackend<unknown>("create_review", gameId, title, body, locale, scores ?? null),
 
-  // Screenshot Uploads
+  // Gamelog (Screenshots, Notes, Audio, Videos, Albums) & Check-in Grouping
+  listGamelogAlbums: (gameId: string) =>
+    callBackend<GamelogAlbum[]>("list_gamelog_albums", gameId),
+  createGamelogAlbum: (
+    gameId: string,
+    title: string,
+    description = "",
+    visibility: Visibility = "private",
+  ) =>
+    callBackend<GamelogAlbum>("create_gamelog_album", gameId, title, description, visibility),
+  createGamelogNote: (
+    gameId: string,
+    body: string,
+    title = "",
+    visibility: Visibility = "private",
+  ) => callBackend<unknown>("create_gamelog_note", gameId, body, title, visibility),
+  audioStatus: () => callBackend<AudioRecorderStatus>("audio_status"),
+  audioStart: () => callBackend<AudioRecorderStatus>("audio_start"),
+  audioStop: () => callBackend<AudioRecorderStatus>("audio_stop"),
+  audioDiscard: () => callBackend<AudioRecorderStatus>("audio_discard"),
+  uploadGamelogAudio: (
+    gameId: string,
+    title = "",
+    body = "",
+    visibility: Visibility = "private",
+  ) => callBackend<unknown>("upload_gamelog_audio", gameId, title, body, visibility),
+  listLocalVideos: (limit = 20) => callBackend<LocalVideoClip[]>("list_local_videos", limit),
+  uploadGamelogVideo: (
+    gameId: string,
+    filePath: string,
+    caption = "",
+    visibility: Visibility = "private",
+    albumId = "",
+    takenAt = "",
+    shareToTimeline = false,
+  ) =>
+    callBackend<{ item?: { id?: string }; shared_post?: { post_id?: string } | null }>(
+      "upload_gamelog_video",
+      gameId,
+      filePath,
+      caption,
+      visibility,
+      albumId,
+      takenAt,
+      shareToTimeline,
+    ),
   uploadScreenshotToGamelog: (
     gameId: string,
     filePath: string,
@@ -129,6 +178,7 @@ export const backend = {
     takenAt = "",
     shareToTimeline = false,
     shareText = "",
+    albumId = "",
   ) =>
     callBackend<{ item?: { id?: string }; shared_post?: { post_id?: string } | null }>(
       "upload_screenshot_to_gamelog",
@@ -139,21 +189,45 @@ export const backend = {
       takenAt,
       shareToTimeline,
       shareText,
+      albumId,
+    ),
+  uploadScreenshotsToCheckin: (
+    filePaths: string[],
+    caption = "",
+    visibility: Visibility = "public",
+    gameId = "",
+    gameTitle = "",
+    isSpoiler = false,
+    groupIntoCheckin = true,
+  ) =>
+    callBackend<CheckInUploadResult>(
+      "upload_screenshots_to_checkin",
+      filePaths,
+      caption,
+      visibility,
+      gameId,
+      gameTitle,
+      isSpoiler,
+      groupIntoCheckin,
     ),
   uploadScreenshotToTimeline: (
     filePath: string,
     caption = "",
     visibility: Visibility = "public",
     gameId = "",
+    gameTitle = "",
     isSpoiler = false,
+    groupIntoCheckin = true,
   ) =>
-    callBackend<{ image_url: string; post: unknown }>(
+    callBackend<CheckInUploadResult>(
       "upload_screenshot_to_timeline",
       filePath,
       caption,
       visibility,
       gameId,
+      gameTitle,
       isSpoiler,
+      groupIntoCheckin,
     ),
 
   // Social

@@ -90,6 +90,40 @@ export interface LocalScreenshot {
   mtime: number;
 }
 
+export interface GamelogAlbum {
+  id: string;
+  title: string;
+  description?: string;
+  visibility?: Visibility;
+  item_count?: number;
+}
+
+export interface AudioRecorderStatus {
+  supported: boolean;
+  recording: boolean;
+  elapsed_sec: number;
+  has_recording: boolean;
+  file_path: string;
+  size_bytes: number;
+}
+
+export interface LocalVideoClip {
+  id: string;
+  file_path: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  taken_at: string;
+  mtime: number;
+}
+
+export interface CheckInUploadResult {
+  mode: "checkin_updated" | "checkin_created" | "timeline_post";
+  checkin_id?: string;
+  image_urls: string[];
+  image_url: string;
+}
+
 export interface HistoryEntry {
   id: string;
   game_id: string;

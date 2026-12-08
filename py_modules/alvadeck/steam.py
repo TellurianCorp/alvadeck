@@ -18,6 +18,7 @@ from typing import Any
 from .http_client import AlvaApiError, guess_image_mime
 
 SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+SUPPORTED_VIDEO_EXTS = {".mp4", ".webm", ".mov", ".m4v"}
 STEAM_TS_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:_\d+)?$")
 ACF_KV_RE = re.compile(r'"([^"]+)"\s+"([^"]*)"')
 MAX_THUMBNAIL_BYTES = 512 * 1024
@@ -32,6 +33,20 @@ class LocalScreenshot:
     file_path: str
     thumbnail_path: str
     filename: str
+    size_bytes: int
+    taken_at: str
+    mtime: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class LocalVideoClip:
+    id: str
+    file_path: str
+    filename: str
+    content_type: str
     size_bytes: int
     taken_at: str
     mtime: float
@@ -296,3 +311,96 @@ def read_thumbnail_data_uri(path_str: str, *, userdata_override: str = "") -> st
     mime = guess_image_mime(path)
     encoded = base64.b64encode(raw).decode("ascii")
     return f"data:{mime};base64,{encoded}"
+
+
+def _video_content_type(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext == ".webm":
+        return "video/webm"
+    if ext == ".mov":
+        return "video/quicktime"
+    return "video/mp4"
+
+
+def allowlisted_video_dirs(home_override: Path | None = None) -> list[Path]:
+    home = home_override if home_override is not None else Path(os.environ.get("DECKY_USER_HOME") or os.path.expanduser("~"))
+    candidates = [
+        home / "Videos",
+        home / "Pictures",
+        home / "Downloads",
+    ]
+    existing: list[Path] = []
+    seen: set[Path] = set()
+    for p in candidates:
+        if not p.is_dir():
+            continue
+        try:
+            res = p.resolve(strict=True)
+        except OSError:
+            continue
+        if res not in seen:
+            seen.add(res)
+            existing.append(res)
+    return existing
+
+
+def validate_video_path(path_str: str, *, home_override: Path | None = None) -> Path:
+    raw = str(path_str or "").strip()
+    if not raw:
+        raise AlvaApiError(status=400, code="invalid_path", message="Video path is required")
+    try:
+        resolved = Path(raw).resolve(strict=True)
+    except OSError as exc:
+        raise AlvaApiError(status=404, code="file_not_found", message="Video file not found") from exc
+
+    if not resolved.is_file():
+        raise AlvaApiError(status=400, code="invalid_path", message="Video path is not a file")
+    if resolved.suffix.lower() not in SUPPORTED_VIDEO_EXTS:
+        raise AlvaApiError(
+            status=400,
+            code="unsupported_format",
+            message="Unsupported video format (use MP4, MOV, or WebM)",
+        )
+    for root in allowlisted_video_dirs(home_override):
+        try:
+            resolved.relative_to(root)
+            return resolved
+        except ValueError:
+            continue
+    raise AlvaApiError(
+        status=403,
+        code="path_not_allowed",
+        message="Video must reside in ~/Videos, ~/Pictures, or ~/Downloads",
+    )
+
+
+def scan_local_videos(*, limit: int = 20, home_override: Path | None = None) -> list[LocalVideoClip]:
+    clips: list[LocalVideoClip] = []
+    seen: set[str] = set()
+    for root in allowlisted_video_dirs(home_override):
+        for entry in root.rglob("*"):
+            if not entry.is_file() or entry.suffix.lower() not in SUPPORTED_VIDEO_EXTS:
+                continue
+            try:
+                resolved = entry.resolve(strict=True)
+                st = resolved.stat()
+            except OSError:
+                continue
+            key = str(resolved)
+            if key in seen or st.st_size <= 0:
+                continue
+            seen.add(key)
+            taken_at = parse_screenshot_timestamp(resolved.name, st.st_mtime)
+            clips.append(
+                LocalVideoClip(
+                    id=f"vid:{resolved.name}:{int(st.st_mtime)}",
+                    file_path=key,
+                    filename=resolved.name,
+                    content_type=_video_content_type(resolved),
+                    size_bytes=st.st_size,
+                    taken_at=taken_at,
+                    mtime=st.st_mtime,
+                )
+            )
+    clips.sort(key=lambda v: v.mtime, reverse=True)
+    return clips[: max(1, limit)]

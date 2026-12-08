@@ -12,7 +12,9 @@ Design guarantees:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 import html
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Any
@@ -26,7 +28,7 @@ from .cloud_saves import (
 )
 from .config import API_BASE_URL, SaveDeviceStore, SettingsStore, TokenStore
 from .http_client import AlvaApiError, HttpClient
-from .steam import validate_screenshot_path
+from .steam import validate_screenshot_path, validate_video_path
 
 VALID_CHECKIN_STATUSES = {"playing", "played", "finished", "replaying", "dropped"}
 VALID_HISTORY_STATUSES = {
@@ -794,7 +796,212 @@ class AlvanistaClient:
 
         return self._http().request_json("POST", "/api/v1/reviews", token=token, json_body=payload)
 
-    # ── Screenshots (Gamelog + Direct Timeline) ─────────────────────────
+    # ── Gamelog (Screenshots, Notes, Audio, Videos, Albums) & Check-in Grouping ──
+
+    def list_gamelog_albums(self, game_id: str) -> list[dict[str, Any]]:
+        token = self._require_token()
+        gamer_id = self._require_gamer_id()
+        resp = self._http().request_json(
+            "GET",
+            f"/api/v1/gamers/{urllib.parse.quote(gamer_id, safe='')}/gamelog/games/{urllib.parse.quote(game_id, safe='')}/albums",
+            token=token,
+        )
+        if isinstance(resp, dict) and isinstance(resp.get("albums"), list):
+            return resp["albums"]
+        return []
+
+    def create_gamelog_album(
+        self,
+        *,
+        game_id: str,
+        title: str,
+        description: str = "",
+        visibility: str = "private",
+        platform_id: int | None = None,
+    ) -> Any:
+        if visibility not in VALID_VISIBILITIES:
+            raise AlvaApiError(status=400, code="invalid_visibility", message="Invalid visibility")
+        clean_title = title.strip()
+        if not clean_title:
+            raise AlvaApiError(status=400, code="empty_title", message="Album title is required")
+        token = self._require_token()
+        gamer_id = self._require_gamer_id()
+        cfg = self.settings.load()
+        pid = int(platform_id if platform_id is not None else cfg.get("pc_platform_id", 6))
+        payload: dict[str, Any] = {
+            "title": clean_title[:120],
+            "platform_id": pid,
+            "visibility": visibility,
+        }
+        if description.strip():
+            payload["description"] = description.strip()[:500]
+        return self._http().request_json(
+            "POST",
+            f"/api/v1/gamers/{urllib.parse.quote(gamer_id, safe='')}/gamelog/games/{urllib.parse.quote(game_id, safe='')}/albums",
+            token=token,
+            json_body=payload,
+        )
+
+    def create_gamelog_note(
+        self,
+        *,
+        game_id: str,
+        body: str,
+        title: str = "",
+        visibility: str = "private",
+        platform_id: int | None = None,
+        taken_at: str = "",
+    ) -> Any:
+        if visibility not in VALID_VISIBILITIES:
+            raise AlvaApiError(status=400, code="invalid_visibility", message="Invalid visibility")
+        clean_body = body.strip()
+        if not clean_body:
+            raise AlvaApiError(status=400, code="empty_body", message="Note text is required")
+        token = self._require_token()
+        gamer_id = self._require_gamer_id()
+        cfg = self.settings.load()
+        pid = int(platform_id if platform_id is not None else cfg.get("pc_platform_id", 6))
+        payload: dict[str, Any] = {
+            "kind": "note",
+            "body": clean_body,
+            "platform_id": pid,
+            "visibility": visibility,
+            "taken_at": taken_at or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        }
+        if title.strip():
+            payload["title"] = title.strip()[:120]
+        return self._http().request_json(
+            "POST",
+            f"/api/v1/gamers/{urllib.parse.quote(gamer_id, safe='')}/gamelog/games/{urllib.parse.quote(game_id, safe='')}/items",
+            token=token,
+            json_body=payload,
+        )
+
+    def upload_gamelog_audio(
+        self,
+        *,
+        game_id: str,
+        file_path: Path,
+        title: str = "",
+        body: str = "",
+        visibility: str = "private",
+        platform_id: int | None = None,
+        taken_at: str = "",
+    ) -> Any:
+        if visibility not in VALID_VISIBILITIES:
+            raise AlvaApiError(status=400, code="invalid_visibility", message="Invalid visibility")
+        token = self._require_token()
+        gamer_id = self._require_gamer_id()
+        cfg = self.settings.load()
+        pid = int(platform_id if platform_id is not None else cfg.get("pc_platform_id", 6))
+        fields: dict[str, str] = {
+            "kind": "audio",
+            "visibility": visibility,
+            "platform_id": str(pid),
+            "taken_at": taken_at or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        }
+        if title.strip():
+            fields["title"] = title.strip()[:120]
+        if body.strip():
+            fields["body"] = body.strip()[:2000]
+        encoded_gamer = urllib.parse.quote(gamer_id, safe="")
+        encoded_game = urllib.parse.quote(game_id, safe="")
+        return self._http().upload_file(
+            f"/api/v1/gamers/{encoded_gamer}/gamelog/games/{encoded_game}/items",
+            token=token,
+            file_path=file_path,
+            file_field="file",
+            fields=fields,
+            timeout=120.0,
+        )
+
+    def upload_gamelog_video(
+        self,
+        *,
+        game_id: str,
+        file_path: str,
+        caption: str = "",
+        visibility: str = "private",
+        album_id: str = "",
+        platform_id: int | None = None,
+        taken_at: str = "",
+        share_to_timeline: bool = False,
+        home_override: Path | None = None,
+    ) -> dict[str, Any]:
+        if visibility not in VALID_VISIBILITIES:
+            raise AlvaApiError(status=400, code="invalid_visibility", message="Invalid visibility")
+        token = self._require_token()
+        gamer_id = self._require_gamer_id()
+        validated = validate_video_path(file_path, home_override=home_override)
+        cfg = self.settings.load()
+        pid = int(platform_id if platform_id is not None else cfg.get("pc_platform_id", 6))
+
+        ext = validated.suffix.lower()
+        content_type = "video/webm" if ext == ".webm" else ("video/quicktime" if ext == ".mov" else "video/mp4")
+        reserve_payload: dict[str, Any] = {
+            "kind": "video",
+            "size_bytes": validated.stat().st_size,
+            "content_type": content_type,
+            "platform_id": pid,
+            "visibility": visibility,
+        }
+        if caption.strip():
+            reserve_payload["body"] = caption.strip()[:2000]
+        if album_id:
+            reserve_payload["album_id"] = album_id
+        if taken_at:
+            reserve_payload["taken_at"] = taken_at
+
+        http = self._http()
+        encoded_gamer = urllib.parse.quote(gamer_id, safe="")
+        encoded_game = urllib.parse.quote(game_id, safe="")
+        reserved = http.request_json(
+            "POST",
+            f"/api/v1/gamers/{encoded_gamer}/gamelog/games/{encoded_game}/uploads",
+            token=token,
+            json_body=reserve_payload,
+        )
+        if not isinstance(reserved, dict) or not reserved.get("item_id") or not reserved.get("upload_url"):
+            raise AlvaApiError(status=502, code="reserve_failed", message="Could not reserve video upload")
+
+        item_id = str(reserved["item_id"])
+        headers = reserved.get("upload_headers") if isinstance(reserved.get("upload_headers"), dict) else {}
+        http.put_raw_url(
+            str(reserved["upload_url"]),
+            file_path=validated,
+            headers={str(k): str(v) for k, v in headers.items()},
+        )
+
+        # Complete upload (briefly poll if server responds processing)
+        encoded_item = urllib.parse.quote(item_id, safe="")
+        item = http.request_json(
+            "POST",
+            f"/api/v1/gamers/{encoded_gamer}/gamelog/items/{encoded_item}/complete",
+            token=token,
+            timeout=90.0,
+        )
+        for _ in range(4):
+            if isinstance(item, dict) and item.get("id"):
+                break
+            time.sleep(2.0)
+            item = http.request_json(
+                "POST",
+                f"/api/v1/gamers/{encoded_gamer}/gamelog/items/{encoded_item}/complete",
+                token=token,
+                timeout=90.0,
+            )
+
+        shared_post = None
+        if share_to_timeline and visibility in ("public", "friends"):
+            shared_post = http.request_json(
+                "POST",
+                f"/api/v1/gamers/{encoded_gamer}/gamelog/items/{encoded_item}/share",
+                token=token,
+                json_body={"text": caption.strip(), "visibility": visibility},
+                timeout=90.0,
+            )
+
+        return {"item": item, "shared_post": shared_post}
 
     def upload_screenshot_to_gamelog(
         self,
@@ -803,6 +1010,7 @@ class AlvanistaClient:
         file_path: str,
         caption: str = "",
         visibility: str = "public",
+        album_id: str = "",
         platform_id: int | None = None,
         taken_at: str = "",
         share_to_timeline: bool = False,
@@ -826,6 +1034,8 @@ class AlvanistaClient:
         }
         if caption.strip():
             fields["body"] = caption.strip()
+        if album_id:
+            fields["album_id"] = album_id
         if taken_at:
             fields["taken_at"] = taken_at
 
@@ -855,6 +1065,136 @@ class AlvanistaClient:
             result["shared_post"] = shared
         return result
 
+    def _get_recent_checkin(self, game_id: str, max_age_hours: int = 12) -> dict[str, Any] | None:
+        token = self._require_token()
+        try:
+            rec = self._http().request_json(
+                "GET",
+                "/api/v1/checkins/last",
+                token=token,
+                query={"game_id": game_id},
+            )
+        except AlvaApiError as exc:
+            if exc.status in (404, 400):
+                return None
+            raise
+        if not isinstance(rec, dict) or not rec.get("id"):
+            return None
+        created_raw = str(rec.get("created_at") or "").strip()
+        if created_raw:
+            try:
+                parsed = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
+                if datetime.now(timezone.utc) - parsed > timedelta(hours=max_age_hours):
+                    return None
+            except ValueError:
+                pass
+        return rec
+
+    def upload_screenshots_to_checkin(
+        self,
+        *,
+        file_paths: list[str],
+        caption: str = "",
+        visibility: str = "public",
+        game_id: str = "",
+        game_title: str = "",
+        is_spoiler: bool = False,
+        group_into_checkin: bool = True,
+    ) -> dict[str, Any]:
+        """Upload one or more screenshots and group them into the active game check-in post."""
+        if visibility not in VALID_VISIBILITIES:
+            raise AlvaApiError(status=400, code="invalid_visibility", message="Invalid visibility")
+        if not file_paths:
+            raise AlvaApiError(status=400, code="empty_selection", message="Select at least one screenshot")
+
+        token = self._require_token()
+        cfg = self.settings.load()
+        userdata_override = str(cfg.get("steam_userdata_dir") or "")
+        validated_files = [
+            validate_screenshot_path(p, userdata_override=userdata_override) for p in file_paths
+        ]
+
+        http = self._http()
+        image_urls: list[str] = []
+        for vf in validated_files:
+            uploaded = http.upload_file(
+                "/api/v1/uploads/image",
+                token=token,
+                file_path=vf,
+                file_field="file",
+            )
+            url = uploaded.get("url") if isinstance(uploaded, dict) else ""
+            if not url:
+                raise AlvaApiError(status=502, code="upload_no_url", message="Image upload did not return a URL")
+            image_urls.append(str(url))
+
+        parts: list[str] = []
+        if caption.strip():
+            parts.append(f"<p>{html.escape(caption.strip())}</p>")
+        for url in image_urls:
+            parts.append(f'<p><img src="{html.escape(url)}" alt="" /></p>')
+        new_html = "".join(parts)
+
+        # Group screenshots inside the same check-in post when a game_id is known
+        if group_into_checkin and game_id:
+            recent = self._get_recent_checkin(game_id)
+            if recent is not None:
+                checkin_id = recent["id"]
+                meta = recent.get("metadata") if isinstance(recent.get("metadata"), dict) else {}
+                existing_comment = str(recent.get("comment") or meta.get("comment") or "").strip()
+                existing_spoiler = bool(recent.get("spoiler") or meta.get("spoiler") or False)
+                combined_comment = f"{existing_comment}{new_html}" if existing_comment else new_html
+                updated = http.request_json(
+                    "PUT",
+                    f"/api/v1/checkins/{urllib.parse.quote(str(checkin_id), safe='')}",
+                    token=token,
+                    json_body={
+                        "comment": combined_comment,
+                        "spoiler": existing_spoiler or bool(is_spoiler),
+                    },
+                )
+                return {
+                    "mode": "checkin_updated",
+                    "checkin_id": checkin_id,
+                    "checkin": updated,
+                    "image_urls": image_urls,
+                    "image_url": image_urls[0],
+                }
+
+            pid = int(cfg.get("pc_platform_id", 6))
+            create_body: dict[str, Any] = {
+                "game_id": game_id,
+                "platform": "Steam Deck",
+                "platform_id": pid,
+                "status": "playing",
+                "comment": new_html,
+                "spoiler": bool(is_spoiler),
+            }
+            if game_title:
+                create_body["game_title"] = game_title
+            created = http.request_json("POST", "/api/v1/checkins", token=token, json_body=create_body)
+            return {
+                "mode": "checkin_created",
+                "checkin": created,
+                "image_urls": image_urls,
+                "image_url": image_urls[0],
+            }
+
+        payload: dict[str, Any] = {
+            "content": new_html,
+            "visibility": visibility,
+            "is_spoiler": bool(is_spoiler),
+        }
+        if game_id:
+            payload["game_id"] = game_id
+        post = http.request_json("POST", "/api/v1/timeline", token=token, json_body=payload)
+        return {
+            "mode": "timeline_post",
+            "image_urls": image_urls,
+            "image_url": image_urls[0],
+            "post": post,
+        }
+
     def upload_screenshot_to_timeline(
         self,
         *,
@@ -862,42 +1202,19 @@ class AlvanistaClient:
         caption: str = "",
         visibility: str = "public",
         game_id: str = "",
+        game_title: str = "",
         is_spoiler: bool = False,
+        group_into_checkin: bool = True,
     ) -> dict[str, Any]:
-        if visibility not in VALID_VISIBILITIES:
-            raise AlvaApiError(status=400, code="invalid_visibility", message="Invalid visibility")
-        token = self._require_token()
-        cfg = self.settings.load()
-        validated_file = validate_screenshot_path(
-            file_path,
-            userdata_override=str(cfg.get("steam_userdata_dir") or ""),
+        return self.upload_screenshots_to_checkin(
+            file_paths=[file_path],
+            caption=caption,
+            visibility=visibility,
+            game_id=game_id,
+            game_title=game_title,
+            is_spoiler=is_spoiler,
+            group_into_checkin=group_into_checkin,
         )
-        http = self._http()
-        uploaded = http.upload_file(
-            "/api/v1/uploads/image",
-            token=token,
-            file_path=validated_file,
-            file_field="file",
-        )
-        image_url = uploaded.get("url") if isinstance(uploaded, dict) else ""
-        if not image_url:
-            raise AlvaApiError(status=502, code="upload_no_url", message="Image upload did not return a URL")
-
-        parts: list[str] = []
-        if caption.strip():
-            parts.append(f"<p>{html.escape(caption.strip())}</p>")
-        parts.append(f'<p><img src="{html.escape(str(image_url))}" alt="" /></p>')
-
-        payload: dict[str, Any] = {
-            "content": "".join(parts),
-            "visibility": visibility,
-            "is_spoiler": bool(is_spoiler),
-        }
-        if game_id:
-            payload["game_id"] = game_id
-
-        post = http.request_json("POST", "/api/v1/timeline", token=token, json_body=payload)
-        return {"image_url": image_url, "post": post}
 
     # ── Social: Feed, Likes (/likes/status), Gamers, Notifications ──────
 
