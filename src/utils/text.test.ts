@@ -4,6 +4,12 @@ import pt from "../i18n/locales/pt.json";
 import { resolveLocale, translate } from "../i18n";
 import { AlvaDeckError, unwrapRpc } from "../api/errors";
 import { isCacheFresh, socialCache } from "../cache/socialCache";
+import {
+  BRANDED_QR_ICON_FRACTION,
+  BRANDED_QR_MARGIN,
+  buildBrandedQrModel,
+  buildGamerCardUrl,
+} from "../components/BrandedQR";
 import { extractFirstImageUrl, formatPlaytime, stripHtml, truncateText } from "./text";
 
 describe("text utilities", () => {
@@ -74,5 +80,25 @@ describe("RPC unwrapping", () => {
     expect(() =>
       unwrapRpc({ ok: false, status: 401, code: "not_authenticated", error: "Sign in required" }),
     ).toThrow(AlvaDeckError);
+  });
+});
+
+describe("BrandedQR GamerCard (spec D11)", () => {
+  it("builds canonical percent-encoded GamerCard URLs and fallback", () => {
+    expect(buildGamerCardUrl("Toy")).toBe("https://www.alvanista.com/u/Toy");
+    expect(buildGamerCardUrl("João Silva")).toBe("https://www.alvanista.com/u/Jo%C3%A3o%20Silva");
+    expect(buildGamerCardUrl("", "uid_42")).toBe("alvanista://uid_42");
+  });
+
+  it("keeps icon under 22% of symbol, uses 4-module quiet zone, and excavates center", () => {
+    const model = buildBrandedQrModel(buildGamerCardUrl("Toy"));
+    expect(model.total).toBe(model.symbolSize + BRANDED_QR_MARGIN * 2);
+    expect(BRANDED_QR_MARGIN).toBe(4);
+    expect(BRANDED_QR_ICON_FRACTION).toBeLessThan(0.22);
+    expect(model.iconSize / model.symbolSize).toBeLessThanOrEqual(0.22);
+    expect(model.pathD.length).toBeGreaterThan(100);
+    // Center module cell must be excavated (never drawn at exact center coordinate)
+    const centerCoord = Math.floor(model.total / 2);
+    expect(model.pathD).not.toContain(`M${centerCoord} ${centerCoord}h`);
   });
 });

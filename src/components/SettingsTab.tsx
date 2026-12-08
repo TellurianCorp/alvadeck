@@ -9,6 +9,7 @@ import {
 import { AlvaDeckError, backend } from "../api/rpc";
 import { socialCache } from "../cache/socialCache";
 import { alvaTheme } from "../theme";
+import { BrandedQR, buildGamerCardUrl } from "./BrandedQR";
 import type {
   LanguageSetting,
   PluginSettings,
@@ -70,17 +71,51 @@ export function SettingsTab({
             <div
               style={{
                 background: alvaTheme.surface,
-                borderRadius: 8,
-                padding: "8px 10px",
+                borderRadius: 10,
+                padding: "12px 10px",
                 border: `1px solid ${alvaTheme.border}`,
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "center",
+                gap: 8,
               }}
             >
-              <div style={{ fontSize: 14, fontWeight: 700, color: alvaTheme.text }}>
-                @{me.username || me.alva_id}
+              <div
+                style={{
+                  background: "#FFFFFF",
+                  padding: 6,
+                  borderRadius: 10,
+                  boxShadow: "0 2px 10px rgba(0, 0, 0, 0.35)",
+                }}
+              >
+                <BrandedQR
+                  value={buildGamerCardUrl(me.username || "", me.user_id || me.alva_id)}
+                  size={168}
+                  title={t("settings.gamerCardTitle", {
+                    username: me.username || me.alva_id || "gamer",
+                  })}
+                />
               </div>
-              {me.alva_id && (
-                <div style={{ fontSize: 11, color: alvaTheme.textMuted }}>{me.alva_id}</div>
-              )}
+              <div style={{ textAlign: "center" }}>
+                <div style={{ fontSize: 14, fontWeight: 700, color: alvaTheme.text }}>
+                  @{me.username || me.alva_id}
+                </div>
+                {me.username && (
+                  <div
+                    style={{
+                      fontSize: 11,
+                      color: alvaTheme.brandLight,
+                      marginTop: 2,
+                      wordBreak: "break-all",
+                    }}
+                  >
+                    alvanista.com/u/{me.username}
+                  </div>
+                )}
+                <div style={{ fontSize: 10, color: alvaTheme.textMuted, marginTop: 4 }}>
+                  {t("settings.gamerCardScanHint")}
+                </div>
+              </div>
             </div>
           </PanelSectionRow>
         )}

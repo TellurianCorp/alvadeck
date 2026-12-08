@@ -165,6 +165,8 @@
   "social.markAllRead": "Mark all read",
   "social.emptyNotifications": "No notifications.",
   "settings.account": "Connected account",
+  "settings.gamerCardTitle": "GamerCard QR code for @{{username}}",
+  "settings.gamerCardScanHint": "Scan to open your Alvanista GamerCard",
   "settings.automation": "Steam Deck automation",
   "settings.autoPresence": "Auto presence ('Playing on Steam Deck')",
   "settings.autoHistory": "Auto sync play history when launching games",
