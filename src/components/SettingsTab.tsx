@@ -7,6 +7,7 @@ import {
   ToggleField,
 } from "@decky/ui";
 import { AlvaDeckError, backend } from "../api/rpc";
+import { gameCompanionCache } from "../cache/gameCompanionCache";
 import { socialCache } from "../cache/socialCache";
 import { alvaTheme } from "../theme";
 import { BrandedQR, buildGamerCardUrl } from "./BrandedQR";
@@ -74,6 +75,7 @@ export function SettingsTab({
     try {
       await backend.logout();
       socialCache.clear();
+      gameCompanionCache.invalidate();
       await onSignedOut();
     } catch (err) {
       setErrorMsg(err instanceof AlvaDeckError ? err.message : t("common.errorGeneric"));
@@ -284,7 +286,7 @@ export function SettingsTab({
                     current: updateInfo.current_version,
                   })
                 : t("settings.upToDate", {
-                    version: updateInfo?.current_version ?? "1.1.0",
+                    version: updateInfo?.current_version ?? "1.2.0",
                   })}
             </div>
             {updateInfo?.update_available && (

@@ -8,6 +8,7 @@ import type {
   CloudSaveOverview,
   DeviceAuthPollResponse,
   DeviceAuthStartResponse,
+  GameCompanionData,
   GameSearchItem,
   GamelogAlbum,
   GamerItem,
@@ -159,6 +160,10 @@ export const backend = {
     locale = "pt",
     scores?: Record<string, number>,
   ) => callBackend<unknown>("create_review", gameId, title, body, locale, scores ?? null),
+  createTip: (gameId: string, body: string, visibility: Visibility = "public") =>
+    callBackend<unknown>("create_tip", gameId, body, visibility),
+  getGameCompanion: (gameId: string) =>
+    callBackend<GameCompanionData>("get_game_companion", gameId),
 
   // Gamelog (Screenshots, Notes, Audio, Videos, Albums) & Check-in Grouping
   listGamelogAlbums: (gameId: string) =>

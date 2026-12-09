@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { definePlugin, toaster } from "@decky/api";
 import { DialogButton, Focusable, PanelSection, PanelSectionRow, staticClasses } from "@decky/ui";
 import { backend } from "./api/rpc";
+import { gameCompanionCache } from "./cache/gameCompanionCache";
 import { socialCache } from "./cache/socialCache";
 import { AuthScreen } from "./components/AuthScreen";
 import { BrandSymbol } from "./components/BrandMark";
@@ -49,6 +50,7 @@ function AlvaDeckApp() {
       }
     } else {
       socialCache.clear();
+      gameCompanionCache.invalidate();
       setUnreadCount(0);
     }
   }, []);

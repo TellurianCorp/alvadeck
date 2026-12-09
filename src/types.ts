@@ -103,6 +103,86 @@ export interface GamelogAlbum {
   item_count?: number;
 }
 
+export interface GameTipItem {
+  id?: number | string;
+  post_id?: string;
+  content?: string;
+  author_username?: string;
+  author_avatar_url?: string;
+  categories?: string[];
+  helpful_count?: number;
+  created_at?: string;
+}
+
+export interface GameGuideItem {
+  id?: number | string;
+  post_id?: string;
+  title?: string;
+  summary?: string;
+  content?: string;
+  author_username?: string;
+  categories?: string[];
+  helpful_count?: number;
+  created_at?: string;
+}
+
+export interface GameReviewItem {
+  id: string;
+  author_name?: string;
+  content?: Record<string, { title?: string; body?: string }>;
+  scores?: {
+    overall?: number;
+    gameplay?: number;
+    story?: number;
+    music?: number;
+    graphics?: number;
+    accessibility?: number;
+  };
+  helpful_count?: number;
+  created_at?: string;
+}
+
+export interface GamelogItemView {
+  id: string;
+  kind: "note" | "screenshot" | "video" | "audio";
+  title?: string | null;
+  body?: string | null;
+  visibility?: Visibility;
+  taken_at?: string | null;
+  created_at?: string;
+  media?: {
+    content_type?: string;
+    duration_ms?: number | null;
+    urls?: {
+      master?: string;
+      w480?: string | null;
+      w960?: string | null;
+      poster?: string | null;
+    };
+  } | null;
+}
+
+export interface GamelogSummaryView {
+  counts?: {
+    note?: number;
+    screenshot?: number;
+    video?: number;
+    audio?: number;
+  };
+  albums?: number;
+  last_item_at?: string | null;
+}
+
+export interface GameCompanionData {
+  game_id: string;
+  tips: GameTipItem[];
+  guides: GameGuideItem[];
+  reviews: GameReviewItem[];
+  gamelog_summary: GamelogSummaryView | null;
+  gamelog_items: GamelogItemView[];
+  feed: TimelinePost[];
+}
+
 export interface AudioRecorderStatus {
   supported: boolean;
   recording: boolean;

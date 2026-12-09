@@ -853,6 +853,142 @@ class AlvanistaClient:
 
         return self._http().request_json("POST", "/api/v1/reviews", token=token, json_body=payload)
 
+    # ── In-Game Companion (Tips, Guides, Reviews, Gamelog, Game Feed) ───
+
+    def create_tip(self, *, game_id: str, body: str, visibility: str = "public") -> Any:
+        if visibility not in VALID_VISIBILITIES:
+            raise AlvaApiError(status=400, code="invalid_visibility", message="Invalid visibility")
+        clean_body = body.strip()
+        if not clean_body:
+            raise AlvaApiError(status=400, code="empty_body", message="Tip text is required")
+        token = self._require_token()
+        return self._http().request_json(
+            "POST",
+            "/api/v1/tips",
+            token=token,
+            json_body={
+                "game_id": game_id,
+                "body": clean_body,
+                "visibility": visibility,
+            },
+        )
+
+    def get_game_companion(self, game_id: str) -> dict[str, Any]:
+        """Fetch full companion context for the active game in parallel:
+        community tips, guides, reviews, user's Gamelog summary/items, and game feed.
+        """
+        clean_gid = game_id.strip()
+        if not clean_gid:
+            raise AlvaApiError(status=400, code="missing_game_id", message="game_id is required")
+
+        token = self._require_token()
+        gamer_id = self._require_gamer_id()
+        http = self._http()
+        encoded_gamer = urllib.parse.quote(gamer_id, safe="")
+        encoded_game = urllib.parse.quote(clean_gid, safe="")
+
+        def _fetch_tips() -> list[dict[str, Any]]:
+            try:
+                resp = http.request_json(
+                    "GET",
+                    "/api/v1/tips",
+                    token=token,
+                    query={"game_id": clean_gid, "page": 1, "page_size": 10},
+                )
+                items = resp.get("items") if isinstance(resp, dict) else []
+                return items if isinstance(items, list) else []
+            except AlvaApiError:
+                return []
+
+        def _fetch_guides() -> list[dict[str, Any]]:
+            try:
+                resp = http.request_json(
+                    "GET",
+                    "/api/v1/guides",
+                    token=token,
+                    query={"game_id": clean_gid, "page": 1, "page_size": 8},
+                )
+                items = resp.get("items") if isinstance(resp, dict) else []
+                return items if isinstance(items, list) else []
+            except AlvaApiError:
+                return []
+
+        def _fetch_reviews() -> list[dict[str, Any]]:
+            try:
+                resp = http.request_json(
+                    "GET",
+                    "/api/v1/reviews",
+                    token=token,
+                    query={"game_id": clean_gid, "page": 1, "page_size": 8},
+                )
+                items = resp.get("items") if isinstance(resp, dict) else []
+                return items if isinstance(items, list) else []
+            except AlvaApiError:
+                return []
+
+        def _fetch_gamelog_summary() -> dict[str, Any] | None:
+            try:
+                resp = http.request_json(
+                    "GET",
+                    f"/api/v1/gamers/{encoded_gamer}/gamelog/games/{encoded_game}/summary",
+                    token=token,
+                )
+                return resp if isinstance(resp, dict) else None
+            except AlvaApiError:
+                return None
+
+        def _fetch_gamelog_items() -> list[dict[str, Any]]:
+            try:
+                resp = http.request_json(
+                    "GET",
+                    f"/api/v1/gamers/{encoded_gamer}/gamelog/games/{encoded_game}/items",
+                    token=token,
+                    query={"limit": 15},
+                )
+                items = resp.get("items") if isinstance(resp, dict) else []
+                return items if isinstance(items, list) else []
+            except AlvaApiError:
+                return []
+
+        def _fetch_game_feed() -> list[dict[str, Any]]:
+            try:
+                resp = http.request_json(
+                    "GET",
+                    f"/api/v1/timeline/game/{encoded_game}",
+                    token=token,
+                    query={"page": 1, "page_size": 10},
+                )
+                raw = []
+                if isinstance(resp, dict):
+                    raw = resp.get("items") or resp.get("posts") or []
+                cleaned: list[dict[str, Any]] = []
+                for p in raw:
+                    if isinstance(p, dict):
+                        item = dict(p)
+                        item.pop("like_count", None)
+                        cleaned.append(item)
+                return cleaned
+            except AlvaApiError:
+                return []
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            f_tips = pool.submit(_fetch_tips)
+            f_guides = pool.submit(_fetch_guides)
+            f_reviews = pool.submit(_fetch_reviews)
+            f_gl_summary = pool.submit(_fetch_gamelog_summary)
+            f_gl_items = pool.submit(_fetch_gamelog_items)
+            f_feed = pool.submit(_fetch_game_feed)
+
+            return {
+                "game_id": clean_gid,
+                "tips": f_tips.result(),
+                "guides": f_guides.result(),
+                "reviews": f_reviews.result(),
+                "gamelog_summary": f_gl_summary.result(),
+                "gamelog_items": f_gl_items.result(),
+                "feed": f_feed.result(),
+            }
+
     # ── Gamelog (Screenshots, Notes, Audio, Videos, Albums) & Check-in Grouping ──
 
     def list_gamelog_albums(self, game_id: str) -> list[dict[str, Any]]:

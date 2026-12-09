@@ -136,6 +136,20 @@ class _MockAlvanistaServer:
             return 201, {"id": "cmt_1"}
         if method == "POST" and path == "/api/v1/posts/p_1/repost":
             return 201, {"id": "rep_1"}
+        if method == "GET" and path.startswith("/api/v1/tips"):
+            return 200, {"items": [{"post_id": "tip_1", "content": "Dash through lasers", "author_username": "zagreus"}]}
+        if method == "POST" and path == "/api/v1/tips":
+            return 201, {"post_id": "tip_new"}
+        if method == "GET" and path.startswith("/api/v1/guides"):
+            return 200, {"items": [{"post_id": "guide_1", "title": "All Keepsakes", "summary": "Complete guide"}]}
+        if method == "GET" and path.startswith("/api/v1/reviews"):
+            return 200, {"items": [{"id": "rev_1", "author_name": "alice", "scores": {"overall": 9.5}, "content": {"pt": {"title": "Obra-prima", "body": "Jogabilidade perfeita"}}}]}
+        if method == "GET" and path == "/api/v1/gamers/gamer_1/gamelog/games/game_hades/summary":
+            return 200, {"counts": {"note": 1, "screenshot": 2, "audio": 0, "video": 0}, "albums": 1}
+        if method == "GET" and path.startswith("/api/v1/gamers/gamer_1/gamelog/games/game_hades/items"):
+            return 200, {"items": [{"id": "gl_1", "kind": "note", "title": "Build", "body": "Athena dash"}]}
+        if method == "GET" and path.startswith("/api/v1/timeline/game/game_hades"):
+            return 200, {"items": [{"id": "gp_1", "actor_username": "bob", "summary": "<p>Cleared Heat 16!</p>", "like_count": 42}]}
         if method == "GET" and path == "/mock-github-latest":
             return 200, {
                 "tag_name": "v2.0.0",
@@ -768,6 +782,19 @@ class TestAlvaDeckBackend(unittest.TestCase):
                 )
                 self.assertTrue(upd["update_available"])
                 self.assertEqual(upd["latest_version"], "2.0.0")
+
+                # In-Game Companion parallel aggregation & quick tip creation
+                comp = client.get_game_companion("game_hades")
+                self.assertEqual(comp["game_id"], "game_hades")
+                self.assertEqual(len(comp["tips"]), 1)
+                self.assertEqual(len(comp["guides"]), 1)
+                self.assertEqual(len(comp["reviews"]), 1)
+                self.assertEqual(comp["gamelog_summary"]["counts"]["screenshot"], 2)
+                self.assertEqual(len(comp["gamelog_items"]), 1)
+                self.assertEqual(len(comp["feed"]), 1)
+                self.assertNotIn("like_count", comp["feed"][0])
+                created_tip = client.create_tip(game_id="game_hades", body="Save Death Defiance for Hades!")
+                self.assertEqual(created_tip["post_id"], "tip_new")
         finally:
             srv.close()
 

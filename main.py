@@ -352,6 +352,22 @@ class Plugin:
             scores=scores,
         )
 
+    async def create_tip(
+        self,
+        game_id: str,
+        body: str,
+        visibility: str = "public",
+    ) -> dict[str, Any]:
+        return await self._run(
+            self.client.create_tip,
+            game_id=game_id,
+            body=body,
+            visibility=visibility,
+        )
+
+    async def get_game_companion(self, game_id: str) -> dict[str, Any]:
+        return await self._run(self.client.get_game_companion, game_id)
+
     # ── Gamelog (Screenshots, Notes, Audio, Videos, Albums) & Check-in Grouping ──
 
     async def list_gamelog_albums(self, game_id: str) -> dict[str, Any]:

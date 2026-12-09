@@ -3,6 +3,7 @@ import en from "../i18n/locales/en.json";
 import pt from "../i18n/locales/pt.json";
 import { resolveLocale, translate } from "../i18n";
 import { AlvaDeckError, unwrapRpc } from "../api/errors";
+import { gameCompanionCache } from "../cache/gameCompanionCache";
 import { isCacheFresh, socialCache } from "../cache/socialCache";
 import {
   BRANDED_QR_ICON_FRACTION,
@@ -126,6 +127,26 @@ describe("social cache", () => {
     socialCache.clear();
     expect(socialCache.getFeed("following")).toBeNull();
     expect(socialCache.getFeed("discover")).toBeNull();
+
+    gameCompanionCache.invalidate();
+    expect(gameCompanionCache.get("g1")).toBeNull();
+    gameCompanionCache.set(
+      "g1",
+      {
+        game_id: "g1",
+        tips: [],
+        guides: [],
+        reviews: [],
+        gamelog_summary: null,
+        gamelog_items: [],
+        feed: [],
+      },
+      1000,
+    );
+    expect(gameCompanionCache.isFresh(gameCompanionCache.get("g1"), 60_000)).toBe(true);
+    expect(gameCompanionCache.isFresh(gameCompanionCache.get("g1"), 500_000)).toBe(false);
+    gameCompanionCache.invalidate("g1");
+    expect(gameCompanionCache.get("g1")).toBeNull();
   });
 });
 
