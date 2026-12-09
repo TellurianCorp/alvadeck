@@ -19,6 +19,9 @@ export interface PluginSettings {
   auto_history_sync: boolean;
   auto_checkin: boolean;
   auto_checkin_delay_min: number;
+  auto_upload_screenshots: boolean;
+  auto_sync_achievements: boolean;
+  show_toasts: boolean;
   default_visibility: Visibility;
   default_screenshot_target: ScreenshotTarget;
   share_gamelog_by_default: boolean;
@@ -148,6 +151,27 @@ export interface HistoryStats {
   lists?: number;
 }
 
+export type FeedScope = "following" | "discover";
+
+export interface CheckinMediaItem {
+  id: string;
+  gamelog_item_id?: string;
+  kind: "screenshot" | "video" | "audio" | "note";
+  url?: string;
+  poster_url?: string;
+  title?: string;
+  caption?: string;
+  duration_ms?: number | null;
+}
+
+export interface UpdateCheckInfo {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
+  download_url: string;
+}
+
 export interface TimelinePost {
   id?: string;
   post_id?: string;
@@ -179,6 +203,9 @@ export interface TimelinePost {
   is_spoiler?: boolean;
   is_nsfw?: boolean;
   comment_count?: number;
+  repost_count?: number;
+  viewer_repost_id?: string;
+  checkin_media?: CheckinMediaItem[];
   created_at?: string;
   liked?: boolean;
   likes_count?: number;

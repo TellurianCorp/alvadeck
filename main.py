@@ -125,6 +125,18 @@ class Plugin:
     async def get_running_session_status(self) -> dict[str, Any]:
         return await self._run(self.session_monitor.status)
 
+    async def record_achievement_unlocked(self, steam_appid: str = "") -> dict[str, Any]:
+        return await self._run(self.session_monitor.record_achievement_unlocked, steam_appid)
+
+    async def handle_new_screenshot(self, steam_appid: str = "") -> dict[str, Any]:
+        return await self._run(self.session_monitor.handle_new_screenshot, steam_appid)
+
+    async def drain_toast_events(self) -> dict[str, Any]:
+        return await self._run(self.session_monitor.drain_toasts)
+
+    async def check_for_update(self, force: bool = False) -> dict[str, Any]:
+        return await self._run(self.client.check_for_update, force=force)
+
     async def get_session_state(self) -> dict[str, Any]:
         def _load() -> dict[str, Any]:
             authed = self.client.is_authenticated()
@@ -504,6 +516,12 @@ class Plugin:
 
     async def toggle_like(self, target_type: str, target_id: str) -> dict[str, Any]:
         return await self._run(self.client.toggle_like, target_type, target_id)
+
+    async def create_comment(self, target_type: str, target_id: str, body: str) -> dict[str, Any]:
+        return await self._run(self.client.create_comment, target_type, target_id, body)
+
+    async def repost_post(self, post_id: str) -> dict[str, Any]:
+        return await self._run(self.client.repost_post, post_id)
 
     async def list_gamers(self, online_only: bool = False, page: int = 1, page_size: int = 30) -> dict[str, Any]:
         return await self._run(self.client.list_gamers, online_only=online_only, page=page, page_size=page_size)

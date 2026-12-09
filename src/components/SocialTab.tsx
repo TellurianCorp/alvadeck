@@ -5,6 +5,7 @@ import {
   Focusable,
   PanelSection,
   PanelSectionRow,
+  TextField,
   ToggleField,
 } from "@decky/ui";
 import { AlvaDeckError, backend } from "../api/rpc";
@@ -15,10 +16,10 @@ import {
   resolveSteamAppTitle,
 } from "../steam/storeNav";
 import { alvaTheme } from "../theme";
-import type { GamerItem, NotificationItem, ResolvedLocale, TimelinePost } from "../types";
+import type { FeedScope, GamerItem, NotificationItem, ResolvedLocale, TimelinePost } from "../types";
 import { formatNotification } from "../utils/notifications";
 import {
-  extractFirstImageUrl,
+  extractAllImageUrls,
   extractSteamStoreLinks,
   formatPlaytime,
   formatShortDate,
@@ -40,7 +41,10 @@ const PREVIEW_CHAR_LIMIT = 180;
 
 export function SocialTab({ t, locale, unreadCount, onUnreadCountChange }: SocialTabProps) {
   const [subTab, setSubTab] = useState<SocialSubTab>("feed");
-  const [posts, setPosts] = useState<TimelinePost[]>(() => socialCache.getFeed()?.items ?? []);
+  const [feedScope, setFeedScope] = useState<FeedScope>("following");
+  const [posts, setPosts] = useState<TimelinePost[]>(
+    () => socialCache.getFeed("following")?.items ?? [],
+  );
   const [onlineOnly, setOnlineOnly] = useState<boolean>(false);
   const [gamers, setGamers] = useState<GamerItem[]>(() => socialCache.getGamers(false)?.items ?? []);
   const [notifications, setNotifications] = useState<NotificationItem[]>(
@@ -49,25 +53,33 @@ export function SocialTab({ t, locale, unreadCount, onUnreadCountChange }: Socia
   const [expandedPosts, setExpandedPosts] = useState<Record<string, boolean>>({});
   const [revealedSpoilers, setRevealedSpoilers] = useState<Record<string, boolean>>({});
   const [likingIds, setLikingIds] = useState<Record<string, boolean>>({});
+  const [repostingIds, setRepostingIds] = useState<Record<string, boolean>>({});
+  const [repostedIds, setRepostedIds] = useState<Record<string, boolean>>({});
+  const [commentingPostId, setCommentingPostId] = useState<string | null>(null);
+  const [commentText, setCommentText] = useState<string>("");
+  const [sendingComment, setSendingComment] = useState<boolean>(false);
+  const [postToast, setPostToast] = useState<Record<string, string>>({});
   const [openingStoreIds, setOpeningStoreIds] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string>("");
 
   const loadFeed = useCallback(
     async (force = false) => {
-      const cached = socialCache.getFeed();
+      const cached = socialCache.getFeed(feedScope);
       if (cached) {
         setPosts(cached.items);
         if (!force && isCacheFresh(cached.updatedAt)) {
           return;
         }
+      } else {
+        setPosts([]);
       }
       setLoading(true);
       setErrorMsg("");
       try {
-        const res = await backend.getHomeTimeline(1, 12);
+        const res = await backend.getHomeTimeline(1, 12, feedScope);
         const items = res.items ?? [];
-        socialCache.setFeed(items);
+        socialCache.setFeed(items, feedScope);
         setPosts(items);
       } catch (err) {
         setErrorMsg(err instanceof AlvaDeckError ? err.message : t("common.errorGeneric"));
@@ -75,7 +87,7 @@ export function SocialTab({ t, locale, unreadCount, onUnreadCountChange }: Socia
         setLoading(false);
       }
     },
-    [t],
+    [feedScope, t],
   );
 
   const loadGamers = useCallback(
@@ -234,6 +246,63 @@ export function SocialTab({ t, locale, unreadCount, onUnreadCountChange }: Socia
     }
   };
 
+  const handleSendComment = async (postId: string) => {
+    const clean = commentText.trim();
+    if (!clean || sendingComment) return;
+    setSendingComment(true);
+    try {
+      await backend.createComment("post", postId, clean);
+      setCommentText("");
+      setCommentingPostId(null);
+      setPosts((prev) =>
+        prev.map((p) =>
+          (p.post_id || p.id) === postId
+            ? { ...p, comment_count: (p.comment_count ?? 0) + 1 }
+            : p,
+        ),
+      );
+      socialCache.updateFeedPost(postId, (p) => ({
+        ...p,
+        comment_count: (p.comment_count ?? 0) + 1,
+      }));
+      setPostToast((prev) => ({ ...prev, [postId]: t("social.commentSent") }));
+    } catch (err) {
+      setErrorMsg(err instanceof AlvaDeckError ? err.message : t("common.errorGeneric"));
+    } finally {
+      setSendingComment(false);
+    }
+  };
+
+  const handleRepost = async (post: TimelinePost) => {
+    const postId = post.post_id || post.id;
+    if (!postId || repostingIds[postId] || repostedIds[postId] || post.viewer_repost_id) return;
+    setRepostingIds((prev) => ({ ...prev, [postId]: true }));
+    try {
+      await backend.repostPost(postId);
+      setRepostedIds((prev) => ({ ...prev, [postId]: true }));
+      setPosts((prev) =>
+        prev.map((p) =>
+          (p.post_id || p.id) === postId
+            ? { ...p, repost_count: (p.repost_count ?? 0) + 1 }
+            : p,
+        ),
+      );
+      socialCache.updateFeedPost(postId, (p) => ({
+        ...p,
+        repost_count: (p.repost_count ?? 0) + 1,
+      }));
+      setPostToast((prev) => ({ ...prev, [postId]: t("social.reposted") }));
+    } catch (err) {
+      setErrorMsg(err instanceof AlvaDeckError ? err.message : t("common.errorGeneric"));
+    } finally {
+      setRepostingIds((prev) => {
+        const next = { ...prev };
+        delete next[postId];
+        return next;
+      });
+    }
+  };
+
   const handleMarkRead = async (notif: NotificationItem) => {
     if (notif.is_read) return;
     try {
@@ -312,6 +381,23 @@ export function SocialTab({ t, locale, unreadCount, onUnreadCountChange }: Socia
       {subTab === "feed" && (
         <>
           <PanelSectionRow>
+            <Focusable style={{ display: "flex", gap: 6, width: "100%" }} flow-children="horizontal">
+              <DialogButton
+                style={pillStyle(feedScope === "following")}
+                onClick={() => setFeedScope("following")}
+              >
+                {t("social.scope.following")}
+              </DialogButton>
+              <DialogButton
+                style={pillStyle(feedScope === "discover")}
+                onClick={() => setFeedScope("discover")}
+              >
+                {t("social.scope.discover")}
+              </DialogButton>
+            </Focusable>
+          </PanelSectionRow>
+
+          <PanelSectionRow>
             <ButtonItem layout="below" disabled={loading} onClick={() => void loadFeed(true)}>
               {loading ? t("common.loading") : t("social.refresh")}
             </ButtonItem>
@@ -349,10 +435,33 @@ export function SocialTab({ t, locale, unreadCount, onUnreadCountChange }: Socia
             const isExpanded = Boolean(expandedPosts[postId]);
             const displayedBody = isExpanded ? fullBody : truncateText(fullBody, PREVIEW_CHAR_LIMIT);
             const isSpoilerHidden = Boolean(post.is_spoiler && !revealedSpoilers[postId]);
-            const postImage =
+            const sessionMedia = Array.isArray(post.checkin_media) ? post.checkin_media : [];
+            const allImages: string[] = [];
+            if (!isSpoilerHidden && !post.is_nsfw) {
+              const seenImgs = new Set<string>();
+              const pushImg = (u?: string | null) => {
+                if (u && u.startsWith("https://") && !seenImgs.has(u)) {
+                  seenImgs.add(u);
+                  allImages.push(u);
+                }
+              };
+              for (const m of sessionMedia) {
+                if (m.kind === "screenshot") pushImg(m.url);
+              }
+              for (const u of extractAllImageUrls(rawHtml)) pushImg(u);
+              if (allImages.length === 0) pushImg(post.image_url);
+            }
+            const audioMedia =
               !isSpoilerHidden && !post.is_nsfw
-                ? post.image_url || extractFirstImageUrl(rawHtml)
-                : null;
+                ? sessionMedia.filter((m) => m.kind === "audio" && m.url)
+                : [];
+            const noteMedia =
+              !isSpoilerHidden && !post.is_nsfw
+                ? sessionMedia.filter((m) => m.kind === "note" && (m.caption || m.title))
+                : [];
+            const visibleImages = isExpanded ? allImages : allImages.slice(0, 2);
+            const hasMoreContent = isLong || allImages.length > 2;
+            const isReposted = Boolean(repostedIds[postId] || post.viewer_repost_id);
             const checkInStatusLabel =
               post.checkin_status && KNOWN_CHECKIN_STATUSES.has(post.checkin_status)
                 ? t(`now.status.${post.checkin_status}`)
@@ -360,8 +469,16 @@ export function SocialTab({ t, locale, unreadCount, onUnreadCountChange }: Socia
             const checkInPlaytime = formatPlaytime(0, post.checkin_playtime_min);
             const likeLabel =
               typeof post.likes_count === "number"
-                ? `${post.liked ? "♥" : "♡"} ${post.liked ? t("social.liked") : t("social.like")} (${post.likes_count})`
-                : `${post.liked ? "♥" : "♡"} ${post.liked ? t("social.liked") : t("social.like")}`;
+                ? `${post.liked ? "♥" : "♡"} ${post.likes_count}`
+                : `${post.liked ? "♥" : "♡"}`;
+            const commentLabel =
+              typeof post.comment_count === "number" && post.comment_count > 0
+                ? `💬 ${post.comment_count}`
+                : "💬";
+            const repostLabel =
+              typeof post.repost_count === "number" && post.repost_count > 0
+                ? `↻ ${post.repost_count}`
+                : "↻";
 
             return (
               <PanelSectionRow key={postId}>
@@ -520,18 +637,93 @@ export function SocialTab({ t, locale, unreadCount, onUnreadCountChange }: Socia
                           {displayedBody}
                         </div>
                       )}
-                      {postImage && (
+                      {visibleImages.length === 1 && (
                         <img
-                          src={postImage}
+                          src={visibleImages[0]}
                           alt=""
                           style={{
                             width: "100%",
-                            maxHeight: isExpanded ? 240 : 130,
+                            maxHeight: isExpanded ? 240 : 140,
                             borderRadius: 6,
                             objectFit: "cover",
                           }}
                         />
                       )}
+                      {visibleImages.length > 1 && (
+                        <div
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "1fr 1fr",
+                            gap: 4,
+                            width: "100%",
+                          }}
+                        >
+                          {visibleImages.map((imgUrl, imgIdx) => (
+                            <img
+                              key={imgUrl}
+                              src={imgUrl}
+                              alt=""
+                              style={{
+                                width: "100%",
+                                height: isExpanded ? 110 : 84,
+                                borderRadius: 6,
+                                objectFit: "cover",
+                                gridColumn:
+                                  visibleImages.length % 2 === 1 && imgIdx === 0
+                                    ? "1 / span 2"
+                                    : undefined,
+                              }}
+                            />
+                          ))}
+                        </div>
+                      )}
+                      {!isExpanded && allImages.length > 2 && (
+                        <div style={{ fontSize: 10, color: alvaTheme.textMuted }}>
+                          {t("social.moreImages", { count: allImages.length - 2 })}
+                        </div>
+                      )}
+                      {audioMedia.map((m) => (
+                        <div
+                          key={m.id}
+                          style={{
+                            background: alvaTheme.surface2,
+                            borderRadius: 6,
+                            padding: "6px 8px",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 4,
+                          }}
+                        >
+                          <div style={{ fontSize: 11, fontWeight: 700, color: alvaTheme.text }}>
+                            🎙 {m.title || t("gamelog.tab.audio")}
+                          </div>
+                          <audio
+                            controls
+                            preload="metadata"
+                            src={m.url}
+                            style={{ width: "100%", height: 32 }}
+                          />
+                        </div>
+                      ))}
+                      {noteMedia.map((m) => (
+                        <div
+                          key={m.id}
+                          style={{
+                            background: alvaTheme.surface2,
+                            borderRadius: 6,
+                            padding: "6px 8px",
+                            fontSize: 11,
+                            color: alvaTheme.textDim,
+                          }}
+                        >
+                          {m.title && (
+                            <div style={{ fontWeight: 700, color: alvaTheme.text, marginBottom: 2 }}>
+                              📝 {m.title}
+                            </div>
+                          )}
+                          {m.caption && <div>{truncateText(m.caption, 140)}</div>}
+                        </div>
+                      ))}
                       {steamLinks.length > 0 && (
                         <Focusable
                           style={{ display: "flex", flexDirection: "column", gap: 4, width: "100%" }}
@@ -563,8 +755,12 @@ export function SocialTab({ t, locale, unreadCount, onUnreadCountChange }: Socia
                     </>
                   )}
 
+                  {postToast[postId] && (
+                    <div style={{ fontSize: 10, color: alvaTheme.emerald }}>{postToast[postId]}</div>
+                  )}
+
                   <Focusable
-                    style={{ display: "flex", gap: 6, width: "100%", marginTop: 2 }}
+                    style={{ display: "flex", gap: 4, width: "100%", marginTop: 2 }}
                     flow-children="horizontal"
                   >
                     <DialogButton
@@ -573,6 +769,24 @@ export function SocialTab({ t, locale, unreadCount, onUnreadCountChange }: Socia
                       onClick={() => void handleToggleLike(post)}
                     >
                       {likeLabel}
+                    </DialogButton>
+
+                    <DialogButton
+                      style={actionBtnStyle(commentingPostId === postId)}
+                      onClick={() => {
+                        setCommentingPostId((prev) => (prev === postId ? null : postId));
+                        setCommentText("");
+                      }}
+                    >
+                      {commentLabel}
+                    </DialogButton>
+
+                    <DialogButton
+                      style={actionBtnStyle(isReposted)}
+                      disabled={Boolean(repostingIds[postId]) || isReposted}
+                      onClick={() => void handleRepost(post)}
+                    >
+                      {repostLabel}
                     </DialogButton>
 
                     {isSpoilerHidden && (
@@ -586,7 +800,7 @@ export function SocialTab({ t, locale, unreadCount, onUnreadCountChange }: Socia
                       </DialogButton>
                     )}
 
-                    {!isSpoilerHidden && isLong && (
+                    {!isSpoilerHidden && hasMoreContent && (
                       <DialogButton
                         style={actionBtnStyle(isExpanded)}
                         onClick={() =>
@@ -597,6 +811,34 @@ export function SocialTab({ t, locale, unreadCount, onUnreadCountChange }: Socia
                       </DialogButton>
                     )}
                   </Focusable>
+
+                  {commentingPostId === postId && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
+                      <TextField
+                        label={t("social.commentPlaceholder")}
+                        value={commentText}
+                        onChange={(e) => setCommentText(e.target.value)}
+                      />
+                      <Focusable style={{ display: "flex", gap: 6 }} flow-children="horizontal">
+                        <DialogButton
+                          style={actionBtnStyle(true)}
+                          disabled={sendingComment || !commentText.trim()}
+                          onClick={() => void handleSendComment(postId)}
+                        >
+                          {sendingComment ? t("common.loading") : t("social.sendComment")}
+                        </DialogButton>
+                        <DialogButton
+                          style={actionBtnStyle(false)}
+                          onClick={() => {
+                            setCommentingPostId(null);
+                            setCommentText("");
+                          }}
+                        >
+                          {t("social.cancel")}
+                        </DialogButton>
+                      </Focusable>
+                    </div>
+                  )}
                 </div>
               </PanelSectionRow>
             );

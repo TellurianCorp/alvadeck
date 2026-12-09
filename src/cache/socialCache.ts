@@ -1,4 +1,4 @@
-import type { GamerItem, NotificationItem, TimelinePost } from "../types";
+import type { FeedScope, GamerItem, NotificationItem, TimelinePost } from "../types";
 
 export const DEFAULT_CACHE_TTL_MS = 2 * 60 * 1000;
 
@@ -8,13 +8,16 @@ export interface CachedSlice<T> {
 }
 
 interface SocialCacheState {
-  feed: CachedSlice<TimelinePost> | null;
+  feedByScope: Record<FeedScope, CachedSlice<TimelinePost> | null>;
   gamers: (CachedSlice<GamerItem> & { onlineOnly: boolean }) | null;
   notifications: (CachedSlice<NotificationItem> & { unread?: number }) | null;
 }
 
 const state: SocialCacheState = {
-  feed: null,
+  feedByScope: {
+    following: null,
+    discover: null,
+  },
   gamers: null,
   notifications: null,
 };
@@ -29,18 +32,23 @@ export function isCacheFresh(
 }
 
 export const socialCache = {
-  getFeed(): CachedSlice<TimelinePost> | null {
-    return state.feed;
+  getFeed(scope: FeedScope = "following"): CachedSlice<TimelinePost> | null {
+    return state.feedByScope[scope];
   },
-  setFeed(items: TimelinePost[], now = Date.now()): void {
-    state.feed = { items, updatedAt: now };
+  setFeed(items: TimelinePost[], scopeOrNow: FeedScope | number = "following", maybeNow?: number): void {
+    const scope: FeedScope = typeof scopeOrNow === "string" ? scopeOrNow : "following";
+    const now = typeof scopeOrNow === "number" ? scopeOrNow : (maybeNow ?? Date.now());
+    state.feedByScope[scope] = { items, updatedAt: now };
   },
   updateFeedPost(postId: string, updater: (post: TimelinePost) => TimelinePost): void {
-    if (!state.feed) return;
-    state.feed = {
-      ...state.feed,
-      items: state.feed.items.map((p) => ((p.post_id || p.id) === postId ? updater(p) : p)),
-    };
+    for (const scope of ["following", "discover"] as FeedScope[]) {
+      const slice = state.feedByScope[scope];
+      if (!slice) continue;
+      state.feedByScope[scope] = {
+        ...slice,
+        items: slice.items.map((p) => ((p.post_id || p.id) === postId ? updater(p) : p)),
+      };
+    }
   },
 
   getGamers(onlineOnly: boolean): CachedSlice<GamerItem> | null {
@@ -79,7 +87,7 @@ export const socialCache = {
   },
 
   clear(): void {
-    state.feed = null;
+    state.feedByScope = { following: null, discover: null };
     state.gamers = null;
     state.notifications = null;
   },

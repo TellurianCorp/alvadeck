@@ -12,6 +12,7 @@ import {
 } from "../components/BrandedQR";
 import { formatNotification, looksLikeI18nKey } from "./notifications";
 import {
+  extractAllImageUrls,
   extractFirstImageUrl,
   extractSteamStoreLinks,
   formatPlaytime,
@@ -31,11 +32,16 @@ describe("text utilities", () => {
     expect(truncateText("abcdefghij", 6)).toBe("abcde…");
   });
 
-  it("extracts the first HTTPS image URL from post HTML", () => {
+  it("extracts the first and all HTTPS image URLs from post HTML", () => {
     expect(
       extractFirstImageUrl('<p>Hello</p><p><img src="https://cdn.alvanista.com/a.webp" alt="" /></p>'),
     ).toBe("https://cdn.alvanista.com/a.webp");
     expect(extractFirstImageUrl('<img src="http://insecure.example/a.png">')).toBeNull();
+    expect(
+      extractAllImageUrls(
+        '<img src="https://cdn.alvanista.com/1.webp"><img src="https://cdn.alvanista.com/2.webp"><img src="https://cdn.alvanista.com/1.webp"><img src="http://bad.example/3.png">',
+      ),
+    ).toEqual(["https://cdn.alvanista.com/1.webp", "https://cdn.alvanista.com/2.webp"]);
   });
 
   it("formats playtime without inventing zero values", () => {
@@ -107,15 +113,19 @@ describe("social cache", () => {
     socialCache.clear();
     expect(socialCache.getFeed()).toBeNull();
 
-    socialCache.setFeed([{ id: "p1", liked: false, likes_count: 2 }], 1000);
-    expect(isCacheFresh(socialCache.getFeed()?.updatedAt, 60_000, 30_000)).toBe(true);
-    expect(isCacheFresh(socialCache.getFeed()?.updatedAt, 60_000, 100_000)).toBe(false);
+    socialCache.setFeed([{ id: "p1", liked: false, likes_count: 2 }], "following", 1000);
+    socialCache.setFeed([{ id: "p2", liked: false, likes_count: 9 }], "discover", 1000);
+    expect(socialCache.getFeed("following")?.items[0].id).toBe("p1");
+    expect(socialCache.getFeed("discover")?.items[0].id).toBe("p2");
+    expect(isCacheFresh(socialCache.getFeed("following")?.updatedAt, 60_000, 30_000)).toBe(true);
+    expect(isCacheFresh(socialCache.getFeed("following")?.updatedAt, 60_000, 100_000)).toBe(false);
 
     socialCache.updateFeedPost("p1", (p) => ({ ...p, liked: true, likes_count: 3 }));
-    expect(socialCache.getFeed()?.items[0]).toMatchObject({ liked: true, likes_count: 3 });
+    expect(socialCache.getFeed("following")?.items[0]).toMatchObject({ liked: true, likes_count: 3 });
 
     socialCache.clear();
-    expect(socialCache.getFeed()).toBeNull();
+    expect(socialCache.getFeed("following")).toBeNull();
+    expect(socialCache.getFeed("discover")).toBeNull();
   });
 });
 

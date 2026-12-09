@@ -1,10 +1,9 @@
-"""Background Steam Deck game session monitor for live presence, history, and auto check-in.
+"""Background Steam Deck game session monitor for live presence, history,
+auto check-in, end-of-session playtime/achievements sync, and auto-upload
+for Steam screenshots (STEAM + R1).
 
 Runs inside Decky Loader's Python daemon (plugin_loader.service), so timers are
-never throttled by Steam CEF while a fullscreen game is active. Combines
-frontend SteamClient lifetime events with a direct Linux /proc SteamLaunch
-fallback so background auto check-in works reliably even when the Quick Access
-Menu stays closed for the entire play session.
+never throttled by Steam CEF while a fullscreen game is active.
 """
 
 from __future__ import annotations
@@ -15,7 +14,7 @@ from typing import Any, Callable
 
 from .client import AlvanistaClient
 from .http_client import AlvaApiError
-from .steam import detect_running_steam_appid, discover_installed_games
+from .steam import detect_running_steam_appid, discover_installed_games, scan_local_screenshots
 
 LogFn = Callable[[str, str], None]
 
@@ -54,10 +53,30 @@ class GameSessionMonitor:
         self._presence_sent: bool = False
         self._history_sent: bool = False
         self._checkin_done: bool = False
+        self._active_checkin_id: str | int | None = None
+        self._checkin_created_this_session: bool = False
+        self._checkin_last_playtime_min: int = 0
+        self._achievements_unlocked: int = 0
         self._last_resolve_attempt_at: float = 0.0
         self._last_checkin_attempt_at: float = 0.0
         self._missing_ticks: int = 0
         self._local_name_cache: dict[str, str] = {}
+        self._auto_uploaded_paths: set[str] = set()
+        self._pending_toasts: list[dict[str, str]] = []
+
+    def _enqueue_toast(self, kind: str, title: str, body: str) -> None:
+        cfg = self.client.settings.load()
+        if not cfg.get("show_toasts", True):
+            return
+        self._pending_toasts.append({"kind": kind, "title": title, "body": body})
+        if len(self._pending_toasts) > 10:
+            self._pending_toasts = self._pending_toasts[-10:]
+
+    def drain_toasts(self) -> list[dict[str, str]]:
+        with self._lock:
+            items = list(self._pending_toasts)
+            self._pending_toasts.clear()
+            return items
 
     def _lookup_local_name(self, appid: str) -> str:
         if appid in self._local_name_cache:
@@ -73,17 +92,7 @@ class GameSessionMonitor:
 
     def status(self) -> dict[str, Any]:
         with self._lock:
-            now = self._clock()
-            elapsed = max(0, int(now - self._started_at)) if self._active_appid and self._started_at > 0 else 0
-            return {
-                "active_appid": self._active_appid,
-                "active_name": self._active_name,
-                "game_id": str((self._resolved_game or {}).get("game_id") or ""),
-                "elapsed_sec": elapsed,
-                "presence_sent": self._presence_sent,
-                "history_sent": self._history_sent,
-                "checkin_done": self._checkin_done,
-            }
+            return self._status_unlocked(self._clock())
 
     def invalidate_mapping(self, steam_appid: str) -> None:
         appid = str(steam_appid).strip()
@@ -92,9 +101,127 @@ class GameSessionMonitor:
                 self._resolved_game = None
                 self._history_sent = False
                 self._checkin_done = False
+                self._active_checkin_id = None
+                self._checkin_created_this_session = False
                 self._last_resolve_attempt_at = 0.0
                 self._last_checkin_attempt_at = 0.0
                 self._log("info", f"Cleared cached resolution for active appid={appid}")
+
+    def record_achievement_unlocked(self, steam_appid: str = "") -> dict[str, Any]:
+        appid = str(steam_appid or "").strip()
+        with self._lock:
+            if not appid or not self._active_appid or appid == self._active_appid:
+                self._achievements_unlocked += 1
+                self._log(
+                    "info",
+                    f"Recorded Steam achievement unlock (session count={self._achievements_unlocked}, appid={appid or self._active_appid})",
+                )
+            return {"count": self._achievements_unlocked}
+
+    def handle_new_screenshot(self, steam_appid: str = "") -> dict[str, Any]:
+        """Auto-upload the newest local screenshot when auto_upload_screenshots is enabled."""
+        if not self.client.is_authenticated():
+            return {"uploaded": False, "reason": "not_authenticated"}
+        cfg = self.client.settings.load()
+        if not cfg.get("auto_upload_screenshots", False):
+            return {"uploaded": False, "reason": "disabled"}
+
+        appid = str(steam_appid or "").strip()
+        with self._lock:
+            if not appid or appid == "0":
+                appid = self._active_appid
+            session_game = dict(self._resolved_game) if self._resolved_game else None
+            active_name = self._active_name
+
+        if not appid:
+            return {"uploaded": False, "reason": "missing_appid"}
+
+        userdata_override = str(cfg.get("steam_userdata_dir") or "")
+        newest = None
+        # Steam may still be flushing the image to disk right after RegisterForScreenshotNotification
+        for attempt in range(4):
+            shots = scan_local_screenshots(
+                steam_appid=appid,
+                limit=3,
+                userdata_override=userdata_override,
+            )
+            with self._lock:
+                for shot in shots:
+                    if shot.file_path not in self._auto_uploaded_paths:
+                        newest = shot
+                        break
+            if newest is not None:
+                break
+            if attempt < 3:
+                time.sleep(0.5)
+
+        if newest is None:
+            return {"uploaded": False, "reason": "no_new_screenshot"}
+
+        with self._lock:
+            self._auto_uploaded_paths.add(newest.file_path)
+
+        game_id = str((session_game or {}).get("game_id") or "")
+        game_title = str((session_game or {}).get("title") or newest.game_name or active_name)
+        if not game_id:
+            try:
+                resolved = self.client.resolve_steam_game(appid, game_title)
+            except Exception:
+                resolved = None
+            if resolved and resolved.get("game_id"):
+                game_id = str(resolved["game_id"])
+                game_title = str(resolved.get("title") or game_title)
+
+        target = str(cfg.get("default_screenshot_target") or "gamelog")
+        visibility = str(cfg.get("default_visibility") or "public")
+        share_by_default = bool(cfg.get("share_gamelog_by_default", True))
+
+        try:
+            if target == "gamelog" and game_id:
+                res = self.client.upload_screenshot_to_gamelog(
+                    game_id=game_id,
+                    file_path=newest.file_path,
+                    caption="",
+                    visibility=visibility,
+                    taken_at=newest.taken_at,
+                    share_to_timeline=share_by_default and visibility != "private",
+                )
+                grouped = bool(res.get("checkin_updated"))
+                self._log(
+                    "info",
+                    f"Auto-uploaded screenshot to Gamelog (grouped_in_checkin={grouped}): {newest.filename}",
+                )
+                with self._lock:
+                    self._enqueue_toast(
+                        "auto_screenshot",
+                        "AlvaDeck",
+                        f"{game_title} · screenshot -> {'Check-in + Gamelog' if grouped else 'Gamelog'}",
+                    )
+                return {"uploaded": True, "mode": "gamelog", "checkin_updated": grouped, "filename": newest.filename}
+
+            res = self.client.upload_screenshots_to_checkin(
+                file_paths=[newest.file_path],
+                caption="",
+                visibility=visibility,
+                game_id=game_id,
+                game_title=game_title,
+                is_spoiler=False,
+                group_into_checkin=True,
+            )
+            mode = str(res.get("mode") or "timeline_post")
+            self._log("info", f"Auto-uploaded screenshot ({mode}): {newest.filename}")
+            with self._lock:
+                self._enqueue_toast(
+                    "auto_screenshot",
+                    "AlvaDeck",
+                    f"{game_title} · screenshot -> Check-in",
+                )
+            return {"uploaded": True, "mode": mode, "filename": newest.filename}
+        except Exception as exc:
+            self._log("warning", f"Auto-upload screenshot failed for {newest.filename}: {exc}")
+            with self._lock:
+                self._auto_uploaded_paths.discard(newest.file_path)
+            return {"uploaded": False, "reason": str(exc)}
 
     def report_from_frontend(self, steam_appid: str, display_name: str = "") -> dict[str, Any]:
         cleaned_id = str(steam_appid or "").strip()
@@ -115,9 +242,81 @@ class GameSessionMonitor:
         self._presence_sent = False
         self._history_sent = False
         self._checkin_done = False
+        self._active_checkin_id = None
+        self._checkin_created_this_session = False
+        self._checkin_last_playtime_min = 0
+        self._achievements_unlocked = 0
         self._last_resolve_attempt_at = 0.0
         self._last_checkin_attempt_at = 0.0
         self._missing_ticks = 0
+
+    def _finalize_ended_session(self, now: float) -> None:
+        ended_appid = self._active_appid
+        ended_game_id = str((self._resolved_game or {}).get("game_id") or "")
+        ended_title = str((self._resolved_game or {}).get("title") or self._active_name)
+        ended_cover = str((self._resolved_game or {}).get("cover_url") or "")
+        elapsed_sec = max(0.0, now - self._started_at) if self._started_at > 0 else 0.0
+        session_min = int(elapsed_sec // 60)
+        checkin_id = self._active_checkin_id
+        created_here = self._checkin_created_this_session
+        last_reported_min = self._checkin_last_playtime_min
+        achievements_count = self._achievements_unlocked
+
+        self._log(
+            "info",
+            f"Game session ended: appid={ended_appid} duration={session_min}m achievements={achievements_count}",
+        )
+        self._reset_session()
+
+        if not self.client.is_authenticated():
+            return
+
+        cfg = self.client.settings.load()
+
+        # 1. Clear live presence
+        if cfg.get("auto_presence", True):
+            try:
+                self.client.clear_my_status()
+                self._log("info", "Cleared live presence after game exit")
+            except Exception as exc:
+                self._log("warning", f"Failed to clear live presence: {exc}")
+
+        # 2. Update check-in playtime_min with the actual session duration
+        if checkin_id is not None and created_here and session_min > last_reported_min:
+            try:
+                self.client.update_checkin_playtime(checkin_id, session_min)
+                self._log("info", f"Updated check-in {checkin_id} playtime to {session_min}m")
+            except Exception as exc:
+                self._log("warning", f"Failed to update check-in playtime: {exc}")
+
+        # 3. Accumulate actual session playtime into play history (never touches ownership)
+        if cfg.get("auto_history_sync", True) and ended_game_id and session_min >= 1:
+            try:
+                self.client.upsert_history(
+                    game_id=ended_game_id,
+                    status="playing",
+                    game_title=ended_title,
+                    game_cover_url=ended_cover,
+                    playtime_minutes=session_min,
+                    playtime_mode="add",
+                    source="checkin",
+                )
+                self._log("info", f"Added {session_min}m to play history for {ended_title!r}")
+            except Exception as exc:
+                self._log("warning", f"Failed to add session playtime to history: {exc}")
+
+        # 4. Sync Steam achievements if any unlocked during this session
+        if achievements_count > 0 and cfg.get("auto_sync_achievements", True):
+            try:
+                self.client.sync_steam_achievements()
+                self._log("info", f"Synced Steam achievements after {achievements_count} unlock(s)")
+                self._enqueue_toast(
+                    "achievements_synced",
+                    "AlvaDeck",
+                    f"{ended_title} · +{achievements_count} achievement(s) synced",
+                )
+            except Exception as exc:
+                self._log("warning", f"Failed to sync Steam achievements on exit: {exc}")
 
     def tick(self) -> dict[str, Any]:
         with self._lock:
@@ -142,21 +341,17 @@ class GameSessionMonitor:
             # 1. No running game detected
             if not detected_appid:
                 if self._active_appid:
-                    # If frontend explicitly told us the app exited (and /proc agrees), end right away.
-                    # Otherwise tolerate 1 missed poll tick so transient launcher handoffs don't reset timers.
                     self._missing_ticks += 1
                     if (self._js_reported and not self._js_appid) or self._missing_ticks >= 2:
-                        ended_appid = self._active_appid
-                        self._log("info", f"Game session ended: appid={ended_appid}")
-                        self._reset_session()
-                        self._maybe_clear_presence()
+                        self._finalize_ended_session(now)
                 return self._status_unlocked(now)
 
             self._missing_ticks = 0
 
             # 2. New game session detected
             if detected_appid != self._active_appid:
-                self._reset_session()
+                if self._active_appid:
+                    self._finalize_ended_session(now)
                 self._active_appid = detected_appid
                 self._active_name = detected_name or f"Steam App {detected_appid}"
                 self._started_at = now
@@ -181,7 +376,7 @@ class GameSessionMonitor:
             auto_checkin = bool(cfg.get("auto_checkin", False))
             delay_min = max(1, min(60, int(cfg.get("auto_checkin_delay_min") or 5)))
 
-            # Resolve game (retry every 30s if unresolved or if transient error occurred)
+            # Resolve game (retry every 30s if unresolved or transient error)
             if self._resolved_game is None and (
                 self._last_resolve_attempt_at == 0.0 or (now - self._last_resolve_attempt_at) >= 30.0
             ):
@@ -265,11 +460,22 @@ class GameSessionMonitor:
                         )
                         self._checkin_done = True
                         if res.get("created"):
+                            checkin_obj = res.get("checkin") if isinstance(res.get("checkin"), dict) else {}
+                            self._active_checkin_id = checkin_obj.get("id")
+                            self._checkin_created_this_session = True
+                            self._checkin_last_playtime_min = elapsed_min
                             self._log(
                                 "info",
-                                f"Auto check-in posted: {game_title!r} ({game_id}, {elapsed_min}m)",
+                                f"Auto check-in posted: {game_title!r} ({game_id}, id={self._active_checkin_id}, {elapsed_min}m)",
+                            )
+                            self._enqueue_toast(
+                                "auto_checkin",
+                                "AlvaDeck · Check-in",
+                                f"{game_title} (Steam Deck)",
                             )
                         else:
+                            self._active_checkin_id = res.get("checkin_id")
+                            self._checkin_created_this_session = False
                             self._log(
                                 "info",
                                 f"Auto check-in skipped ({res.get('reason')}): {game_title!r} ({game_id})",
@@ -284,18 +490,6 @@ class GameSessionMonitor:
 
             return self._status_unlocked(now)
 
-    def _maybe_clear_presence(self) -> None:
-        if not self.client.is_authenticated():
-            return
-        cfg = self.client.settings.load()
-        if not cfg.get("auto_presence", True):
-            return
-        try:
-            self.client.clear_my_status()
-            self._log("info", "Cleared live presence after game exit")
-        except Exception as exc:
-            self._log("warning", f"Failed to clear live presence: {exc}")
-
     def _status_unlocked(self, now: float) -> dict[str, Any]:
         elapsed = max(0, int(now - self._started_at)) if self._active_appid and self._started_at > 0 else 0
         return {
@@ -306,4 +500,5 @@ class GameSessionMonitor:
             "presence_sent": self._presence_sent,
             "history_sent": self._history_sent,
             "checkin_done": self._checkin_done,
+            "achievements_unlocked": self._achievements_unlocked,
         }

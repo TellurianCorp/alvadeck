@@ -37,6 +37,22 @@ export function extractFirstImageUrl(raw: string | undefined | null): string | n
   return match ? match[1] : null;
 }
 
+export function extractAllImageUrls(raw: string | undefined | null): string[] {
+  if (!raw) return [];
+  const re = /<img[^>]+src=["'](https:\/\/[^"']+)["']/gi;
+  const seen = new Set<string>();
+  const urls: string[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(raw)) !== null) {
+    const url = m[1];
+    if (!seen.has(url)) {
+      seen.add(url);
+      urls.push(url);
+    }
+  }
+  return urls;
+}
+
 export interface SteamStoreLink {
   kind: "app" | "bundle" | "sub";
   id: string;

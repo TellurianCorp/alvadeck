@@ -14,11 +14,13 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import html
+import json
 import time
 import urllib.parse
 from pathlib import Path
 from typing import Any
 
+from . import __version__ as ALVADECK_VERSION
 from .cloud_saves import (
     DAV_USERNAME,
     apply_retroarch_cloud_sync,
@@ -62,6 +64,7 @@ class AlvanistaClient:
         self._identity_cache: dict[str, Any] | None = None
         self._synced_steam_map: dict[str, dict[str, Any]] | None = None
         self._appid_lookup_cache: dict[str, dict[str, Any] | None] = {}
+        self._update_cache: tuple[float, dict[str, Any]] | None = None
 
     def _http(self) -> HttpClient:
         cfg = self.settings.load()
@@ -557,6 +560,17 @@ class AlvanistaClient:
         self._synced_steam_map = None
         return results
 
+    def sync_steam_achievements(self) -> Any:
+        token = self._require_token()
+        gamer_id = self._require_gamer_id()
+        encoded = urllib.parse.quote(gamer_id, safe="")
+        return self._http().request_json(
+            "POST",
+            f"/api/v1/gamers/{encoded}/achievements/sync-steam",
+            token=token,
+            json_body={},
+        )
+
     # ── Hybrid Cloud Save Overview & RetroArch WebDAV Pairing ───────────
 
     def get_cloud_save_overview(self, *, home_override: Path | None = None) -> dict[str, Any]:
@@ -796,6 +810,16 @@ class AlvanistaClient:
             game_cover_url=game_cover_url,
         )
         return {"created": True, "checkin": created}
+
+    def update_checkin_playtime(self, checkin_id: str | int, playtime_min: int) -> Any:
+        token = self._require_token()
+        safe_min = max(1, int(playtime_min))
+        return self._http().request_json(
+            "PUT",
+            f"/api/v1/checkins/{urllib.parse.quote(str(checkin_id), safe='')}",
+            token=token,
+            json_body={"playtime_min": safe_min},
+        )
 
     def create_review(
         self,
@@ -1360,6 +1384,91 @@ class AlvanistaClient:
             token=token,
             json_body={"target_type": target_type, "target_id": target_id},
         )
+
+    def create_comment(self, target_type: str, target_id: str, body: str) -> Any:
+        clean_body = body.strip()
+        if not clean_body:
+            raise AlvaApiError(status=400, code="empty_body", message="Comment text is required")
+        token = self._require_token()
+        return self._http().request_json(
+            "POST",
+            "/api/v1/comments",
+            token=token,
+            json_body={
+                "target_type": target_type,
+                "target_id": target_id,
+                "body": clean_body,
+            },
+        )
+
+    def repost_post(self, post_id: str) -> Any:
+        clean_id = post_id.strip()
+        if not clean_id:
+            raise AlvaApiError(status=400, code="invalid_post_id", message="Post ID is required")
+        token = self._require_token()
+        return self._http().request_json(
+            "POST",
+            f"/api/v1/posts/{urllib.parse.quote(clean_id, safe='')}/repost",
+            token=token,
+            json_body={"type": "repost"},
+        )
+
+    def check_for_update(
+        self,
+        *,
+        force: bool = False,
+        current_version: str = ALVADECK_VERSION,
+        release_api_url: str = "https://api.github.com/repos/TellurianCorp/alvadeck/releases/latest",
+    ) -> dict[str, Any]:
+        """Check GitHub Releases for a newer AlvaDeck version (cached for 6 hours)."""
+        now = time.monotonic()
+        if not force and self._update_cache is not None and (now - self._update_cache[0]) < 6 * 3600:
+            return dict(self._update_cache[1])
+
+        import urllib.request
+        from .http_client import USER_AGENT, build_ssl_context
+
+        req = urllib.request.Request(
+            release_api_url,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": USER_AGENT,
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10.0, context=build_ssl_context()) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except Exception as exc:
+            raise AlvaApiError(status=0, code="update_check_failed", message=f"Update check failed: {exc}") from exc
+
+        tag = str(data.get("tag_name") or "").strip()
+        latest = tag.lstrip("vV")
+        release_url = str(data.get("html_url") or "https://github.com/TellurianCorp/alvadeck/releases/latest")
+        download_url = "https://github.com/TellurianCorp/alvadeck/releases/latest/download/AlvaDeck.zip"
+        for asset in data.get("assets") or []:
+            if isinstance(asset, dict) and str(asset.get("name") or "").endswith(".zip"):
+                dl = str(asset.get("browser_download_url") or "").strip()
+                if dl.startswith("https://"):
+                    download_url = dl
+                    break
+
+        def _parse_ver(v: str) -> tuple[int, ...]:
+            parts: list[int] = []
+            for p in v.lstrip("vV").split("."):
+                digits = "".join(ch for ch in p if ch.isdigit())
+                parts.append(int(digits) if digits else 0)
+            return tuple(parts)
+
+        update_available = bool(latest) and _parse_ver(latest) > _parse_ver(current_version)
+        info = {
+            "current_version": current_version,
+            "latest_version": latest or current_version,
+            "update_available": update_available,
+            "release_url": release_url,
+            "download_url": download_url,
+        }
+        self._update_cache = (now, info)
+        return dict(info)
 
     def list_gamers(self, *, online_only: bool = False, page: int = 1, page_size: int = 30) -> Any:
         token = self._require_token()

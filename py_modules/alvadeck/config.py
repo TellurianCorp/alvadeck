@@ -21,6 +21,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_history_sync": True,
     "auto_checkin": False,
     "auto_checkin_delay_min": 5,
+    "auto_upload_screenshots": False,
+    "auto_sync_achievements": True,
+    "show_toasts": True,
     "default_visibility": "public",
     "default_screenshot_target": "gamelog",
     "share_gamelog_by_default": True,
@@ -86,7 +89,7 @@ class SettingsStore:
                 continue
             if key == "language" and val not in VALID_LANGUAGES:
                 continue
-            if key == "auto_checkin":
+            if key in ("auto_checkin", "auto_upload_screenshots", "auto_sync_achievements", "show_toasts"):
                 merged[key] = bool(val)
                 continue
             if key == "auto_checkin_delay_min":
@@ -117,7 +120,7 @@ class SettingsStore:
                     val = int(val)
                 except (TypeError, ValueError):
                     continue
-            if key == "auto_checkin":
+            if key in ("auto_checkin", "auto_upload_screenshots", "auto_sync_achievements", "show_toasts"):
                 val = bool(val)
             if key == "auto_checkin_delay_min":
                 try:

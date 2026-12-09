@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { definePlugin } from "@decky/api";
+import { definePlugin, toaster } from "@decky/api";
 import { DialogButton, Focusable, PanelSection, PanelSectionRow, staticClasses } from "@decky/ui";
 import { backend } from "./api/rpc";
 import { socialCache } from "./cache/socialCache";
@@ -11,7 +11,13 @@ import { SettingsTab } from "./components/SettingsTab";
 import { SocialTab } from "./components/SocialTab";
 import { SyncTab } from "./components/SyncTab";
 import { createTranslator, resolveLocale } from "./i18n";
-import { readMainRunningApp, subscribeAppLifetime, useRunningGame } from "./steam/runningGame";
+import {
+  readMainRunningApp,
+  subscribeAchievementUnlocked,
+  subscribeAppLifetime,
+  subscribeScreenshotCaptured,
+  useRunningGame,
+} from "./steam/runningGame";
 import { alvaTheme } from "./theme";
 import type { PluginSettings, ResolvedGame, SessionState } from "./types";
 
@@ -203,6 +209,27 @@ function startGameWatcher(): () => void {
   let consecutiveNullPolls = 0;
   let stopped = false;
 
+  const flushToasts = async () => {
+    if (stopped) return;
+    try {
+      const items = await backend.drainToastEvents();
+      for (const item of items) {
+        try {
+          toaster.toast({
+            title: item.title || "AlvaDeck",
+            body: item.body,
+            logo: <BrandSymbol size={24} />,
+            duration: 4000,
+          });
+        } catch {
+          /* ignore toaster error */
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  };
+
   const pushState = (app: { appid: string; displayName: string } | null, force = false) => {
     if (stopped) return;
     const appid = app?.appid ?? "";
@@ -210,12 +237,14 @@ function startGameWatcher(): () => void {
     const key = `${appid}|${name}`;
     if (!force && key === lastReportedKey) return;
     lastReportedKey = key;
-    void backend.reportRunningGame(appid, name).catch(() => {
-      // Allow retry on the next poll tick if the RPC failed transiently
-      if (lastReportedKey === key) {
-        lastReportedKey = "__retry__";
-      }
-    });
+    void backend
+      .reportRunningGame(appid, name)
+      .then(() => flushToasts())
+      .catch(() => {
+        if (lastReportedKey === key) {
+          lastReportedKey = "__retry__";
+        }
+      });
   };
 
   // Instant launch/exit notifications from SteamClient.GameSessions
@@ -224,9 +253,25 @@ function startGameWatcher(): () => void {
     pushState(app, true);
   });
 
-  // Fallback poll (tolerates 1 transient null flicker during Proton handoffs)
+  // Auto-upload screenshots captured via STEAM + R1 when enabled in Settings
+  const unsubScreenshot = subscribeScreenshotCaptured((appid) => {
+    if (stopped) return;
+    void backend
+      .handleNewScreenshot(appid)
+      .then(() => flushToasts())
+      .catch(() => undefined);
+  });
+
+  // Track unlocked achievements during session so they sync automatically on exit
+  const unsubAchievement = subscribeAchievementUnlocked((appid) => {
+    if (stopped) return;
+    void backend.recordAchievementUnlocked(appid).catch(() => undefined);
+  });
+
+  // Fallback poll (tolerates 1 transient null flicker during Proton handoffs) + toast drain
   const poll = () => {
     if (stopped) return;
+    void flushToasts();
     const current = readMainRunningApp();
     if (!current) {
       consecutiveNullPolls += 1;
@@ -247,6 +292,8 @@ function startGameWatcher(): () => void {
   return () => {
     stopped = true;
     unsubLifetime();
+    unsubScreenshot();
+    unsubAchievement();
     clearInterval(timer);
   };
 }

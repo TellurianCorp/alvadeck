@@ -130,6 +130,23 @@ class _MockAlvanistaServer:
             return 204, None
         if method == "POST" and path == "/api/v1/gamers/gamer_1/history/upsert":
             return 200, {"status": "ok"}
+        if method == "POST" and path == "/api/v1/gamers/gamer_1/achievements/sync-steam":
+            return 200, {"synced": True}
+        if method == "POST" and path == "/api/v1/comments":
+            return 201, {"id": "cmt_1"}
+        if method == "POST" and path == "/api/v1/posts/p_1/repost":
+            return 201, {"id": "rep_1"}
+        if method == "GET" and path == "/mock-github-latest":
+            return 200, {
+                "tag_name": "v2.0.0",
+                "html_url": "https://github.com/TellurianCorp/alvadeck/releases/tag/v2.0.0",
+                "assets": [
+                    {
+                        "name": "AlvaDeck.zip",
+                        "browser_download_url": "https://github.com/TellurianCorp/alvadeck/releases/download/v2.0.0/AlvaDeck.zip",
+                    }
+                ],
+            }
         if method == "GET" and path == "/api/v1/gamers/gamer_1/gamelog/games/game_hades/albums":
             return 200, {"albums": [{"id": "alb_1", "title": "Boss Fights", "item_count": 3}]}
         if method == "POST" and path == "/api/v1/gamers/gamer_1/gamelog/games/game_hades/albums":
@@ -686,7 +703,7 @@ class TestAlvaDeckBackend(unittest.TestCase):
                 st2 = monitor.tick()
                 self.assertFalse(st2["checkin_done"])
 
-                # Tick 3 (t=125s): past 2-minute threshold -> auto check-in fires cleanly!
+                # Tick 3 (t=125s): past 2-minute threshold -> auto check-in fires cleanly + toast queued!
                 now[0] += 35.0
                 st3 = monitor.tick()
                 self.assertTrue(st3["checkin_done"])
@@ -697,8 +714,27 @@ class TestAlvaDeckBackend(unittest.TestCase):
                 self.assertEqual(chk_body["platform"], "Steam Deck")
                 self.assertEqual(chk_body["status"], "playing")
                 self.assertEqual(chk_body["playtime_min"], 2)
+                toasts = monitor.drain_toasts()
+                self.assertEqual(len(toasts), 1)
+                self.assertEqual(toasts[0]["kind"], "auto_checkin")
 
-                # Tick 4 & 5: game exits (/proc returns None for 2 ticks) -> presence cleared
+                # Auto-upload screenshot (STEAM + R1) groups into active check-in and deduplicates
+                shots_dir = root / "userdata" / "123456" / "760" / "remote" / "1145360" / "screenshots"
+                shots_dir.mkdir(parents=True)
+                auto_shot = shots_dir / "20261209200500_1.jpg"
+                auto_shot.write_bytes(b"\xff\xd8\xff\xe0autoshots")
+                settings.update({"steam_userdata_dir": str(root / "userdata"), "auto_upload_screenshots": True})
+                shot_res1 = monitor.handle_new_screenshot("1145360")
+                self.assertTrue(shot_res1["uploaded"])
+                self.assertTrue(shot_res1["checkin_updated"])
+                shot_res2 = monitor.handle_new_screenshot("1145360")
+                self.assertFalse(shot_res2["uploaded"])  # deduplicated
+
+                # Unlock an achievement and play for 25 total minutes before exiting
+                monitor.record_achievement_unlocked("1145360")
+                now[0] += 23 * 60.0  # total ~25 min
+
+                # Tick 4 & 5: game exits (/proc returns None for 2 ticks) -> updates playtime, syncs achievements, clears presence
                 proc_state[0] = None
                 now[0] += 15.0
                 monitor.tick()  # grace tick 1
@@ -709,6 +745,29 @@ class TestAlvaDeckBackend(unittest.TestCase):
                 self.assertTrue(
                     any(r.method == "DELETE" and r.path == "/api/v1/activity/status" for r in srv.requests)
                 )
+                put_playtimes = [
+                    json.loads(r.body.decode("utf-8"))
+                    for r in srv.requests
+                    if r.method == "PUT" and r.path == "/api/v1/checkins/chk_100" and b"playtime_min" in r.body
+                ]
+                self.assertEqual(len(put_playtimes), 1)
+                self.assertGreaterEqual(put_playtimes[0]["playtime_min"], 25)
+                self.assertTrue(
+                    any(r.method == "POST" and r.path.endswith("/achievements/sync-steam") for r in srv.requests)
+                )
+
+                # Social comment, repost, and update checker
+                cmt = client.create_comment("post", "p_1", "GG!")
+                self.assertEqual(cmt["id"], "cmt_1")
+                rep = client.repost_post("p_1")
+                self.assertEqual(rep["id"], "rep_1")
+                upd = client.check_for_update(
+                    force=True,
+                    current_version="1.1.0",
+                    release_api_url=f"{srv.base_url}/mock-github-latest",
+                )
+                self.assertTrue(upd["update_available"])
+                self.assertEqual(upd["latest_version"], "2.0.0")
         finally:
             srv.close()
 

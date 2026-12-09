@@ -22,6 +22,7 @@ import type {
   RpcResponse,
   SessionState,
   TimelinePost,
+  UpdateCheckInfo,
   Visibility,
 } from "../types";
 
@@ -47,7 +48,19 @@ export const backend = {
       presence_sent: boolean;
       history_sent: boolean;
       checkin_done: boolean;
+      achievements_unlocked?: number;
     }>("report_running_game", steamAppId, displayName),
+  recordAchievementUnlocked: (steamAppId = "") =>
+    callBackend<{ count: number }>("record_achievement_unlocked", steamAppId),
+  handleNewScreenshot: (steamAppId = "") =>
+    callBackend<{ uploaded: boolean; mode?: string; checkin_updated?: boolean; filename?: string; reason?: string }>(
+      "handle_new_screenshot",
+      steamAppId,
+    ),
+  drainToastEvents: () =>
+    callBackend<Array<{ kind: string; title: string; body: string }>>("drain_toast_events"),
+  checkForUpdate: (force = false) =>
+    callBackend<UpdateCheckInfo>("check_for_update", force),
   getSessionState: () => callBackend<SessionState>("get_session_state"),
   deviceAuthStart: (deviceName = "Steam Deck") =>
     callBackend<DeviceAuthStartResponse>("device_auth_start", deviceName),
@@ -268,6 +281,10 @@ export const backend = {
     ),
   toggleLike: (targetType: string, targetId: string) =>
     callBackend<{ liked: boolean; count: number }>("toggle_like", targetType, targetId),
+  createComment: (targetType: string, targetId: string, body: string) =>
+    callBackend<unknown>("create_comment", targetType, targetId, body),
+  repostPost: (postId: string) =>
+    callBackend<{ id?: string; post_id?: string }>("repost_post", postId),
   listGamers: (onlineOnly = false, page = 1, pageSize = 30) =>
     callBackend<{ items?: GamerItem[]; total?: number }>("list_gamers", onlineOnly, page, pageSize),
   listNotifications: (page = 1, pageSize = 20) =>

@@ -21,6 +21,16 @@ interface SteamWindowGlobals {
       RegisterForAppLifetimeNotifications?: (
         cb: (notification: { unAppID?: number; bRunning?: boolean }) => void,
       ) => { unregister?: () => void };
+      RegisterForScreenshotNotification?: (
+        cb: (notification: {
+          unAppID?: number;
+          strOperation?: string;
+          details?: { nAppID?: number };
+        }) => void,
+      ) => { unregister?: () => void };
+      RegisterForAchievementNotification?: (
+        cb: (notification: { unAppID?: number }) => void,
+      ) => { unregister?: () => void };
     };
   };
 }
@@ -117,6 +127,72 @@ export function subscribeAppLifetime(
         }
       } catch {
         /* ignore callback error */
+      }
+    });
+    return () => {
+      try {
+        handle?.unregister?.();
+      } catch {
+        /* ignore */
+      }
+    };
+  } catch {
+    return () => undefined;
+  }
+}
+
+/**
+ * Subscribes to native Steam screenshot captures (STEAM + R1) so AlvaDeck
+ * can auto-upload new screenshots to Gamelog / active Check-in.
+ */
+export function subscribeScreenshotCaptured(onCaptured: (appid: string) => void): () => void {
+  try {
+    const globals = window as unknown as SteamWindowGlobals;
+    const register = globals.SteamClient?.GameSessions?.RegisterForScreenshotNotification;
+    if (typeof register !== "function") {
+      return () => undefined;
+    }
+    const handle = register((notif) => {
+      try {
+        if (notif?.strOperation && notif.strOperation !== "written") return;
+        const numId =
+          (typeof notif?.unAppID === "number" && notif.unAppID > 0 ? notif.unAppID : 0) ||
+          (typeof notif?.details?.nAppID === "number" && notif.details.nAppID > 0
+            ? notif.details.nAppID
+            : 0);
+        const appid = numId > 0 ? String(numId) : readMainRunningApp()?.appid ?? "";
+        if (appid) onCaptured(appid);
+      } catch {
+        /* ignore */
+      }
+    });
+    return () => {
+      try {
+        handle?.unregister?.();
+      } catch {
+        /* ignore */
+      }
+    };
+  } catch {
+    return () => undefined;
+  }
+}
+
+/** Subscribes to native Steam achievement unlock notifications during a play session. */
+export function subscribeAchievementUnlocked(onUnlocked: (appid: string) => void): () => void {
+  try {
+    const globals = window as unknown as SteamWindowGlobals;
+    const register = globals.SteamClient?.GameSessions?.RegisterForAchievementNotification;
+    if (typeof register !== "function") {
+      return () => undefined;
+    }
+    const handle = register((notif) => {
+      try {
+        const numId = typeof notif?.unAppID === "number" && notif.unAppID > 0 ? notif.unAppID : 0;
+        const appid = numId > 0 ? String(numId) : readMainRunningApp()?.appid ?? "";
+        onUnlocked(appid);
+      } catch {
+        /* ignore */
       }
     });
     return () => {

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   ButtonItem,
   DropdownItem,
@@ -14,6 +14,7 @@ import type {
   LanguageSetting,
   PluginSettings,
   ScreenshotTarget,
+  UpdateCheckInfo,
   UserIdentity,
   Visibility,
 } from "../types";
@@ -35,6 +36,24 @@ export function SettingsTab({
 }: SettingsTabProps) {
   const [saving, setSaving] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string>("");
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
+
+  const runUpdateCheck = useCallback(async (force = false) => {
+    setCheckingUpdate(true);
+    try {
+      const info = await backend.checkForUpdate(force);
+      setUpdateInfo(info);
+    } catch {
+      /* update check is best-effort */
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void runUpdateCheck(false);
+  }, [runUpdateCheck]);
 
   const patchSetting = async (patch: Partial<PluginSettings>) => {
     setSaving(true);
@@ -172,6 +191,28 @@ export function SettingsTab({
             />
           </PanelSectionRow>
         )}
+        <PanelSectionRow>
+          <ToggleField
+            label={t("settings.autoUploadShots")}
+            description={t("settings.autoUploadShotsDesc")}
+            checked={Boolean(settings.auto_upload_screenshots)}
+            onChange={(val) => void patchSetting({ auto_upload_screenshots: val })}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label={t("settings.autoSyncAchievements")}
+            checked={settings.auto_sync_achievements !== false}
+            onChange={(val) => void patchSetting({ auto_sync_achievements: val })}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label={t("settings.showToasts")}
+            checked={settings.show_toasts !== false}
+            onChange={(val) => void patchSetting({ show_toasts: val })}
+          />
+        </PanelSectionRow>
       </PanelSection>
 
       <PanelSection title={t("settings.defaults")}>
@@ -218,6 +259,49 @@ export function SettingsTab({
             selectedOption={settings.language}
             onChange={(opt) => void patchSetting({ language: opt.data as LanguageSetting })}
           />
+        </PanelSectionRow>
+      </PanelSection>
+
+      <PanelSection title={t("settings.updatesTitle")}>
+        <PanelSectionRow>
+          <div
+            style={{
+              background: alvaTheme.surface,
+              borderRadius: 8,
+              padding: "8px 10px",
+              border: `1px solid ${
+                updateInfo?.update_available ? alvaTheme.accent : alvaTheme.border
+              }`,
+              display: "flex",
+              flexDirection: "column",
+              gap: 4,
+            }}
+          >
+            <div style={{ fontSize: 12, fontWeight: 700, color: alvaTheme.text }}>
+              {updateInfo?.update_available
+                ? t("settings.updateAvailable", {
+                    latest: updateInfo.latest_version,
+                    current: updateInfo.current_version,
+                  })
+                : t("settings.upToDate", {
+                    version: updateInfo?.current_version ?? "1.1.0",
+                  })}
+            </div>
+            {updateInfo?.update_available && (
+              <div style={{ fontSize: 10, color: alvaTheme.textMuted, wordBreak: "break-all" }}>
+                {t("settings.updateHowTo")} {updateInfo.download_url}
+              </div>
+            )}
+          </div>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            disabled={checkingUpdate}
+            onClick={() => void runUpdateCheck(true)}
+          >
+            {checkingUpdate ? t("common.loading") : t("settings.checkUpdates")}
+          </ButtonItem>
         </PanelSectionRow>
       </PanelSection>
     </>
