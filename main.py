@@ -22,6 +22,7 @@ from alvadeck.audio import AudioRecorder  # noqa: E402
 from alvadeck.client import AlvanistaClient  # noqa: E402
 from alvadeck.config import SaveDeviceStore, SettingsStore, TokenStore  # noqa: E402
 from alvadeck.http_client import AlvaApiError  # noqa: E402
+from alvadeck.session_monitor import GameSessionMonitor  # noqa: E402
 from alvadeck.steam import (  # noqa: E402
     discover_installed_games,
     read_thumbnail_data_uri,
@@ -57,11 +58,31 @@ class Plugin:
         self.save_device_store = SaveDeviceStore(resolved_dir)
         self.audio_recorder = AudioRecorder(resolved_dir)
         self.client = AlvanistaClient(self.settings_store, self.token_store, self.save_device_store)
+        self.session_monitor = GameSessionMonitor(self.client, log=_log)
+        self._monitor_task: asyncio.Task[None] | None = None
+
+    async def _session_monitor_loop(self) -> None:
+        while True:
+            try:
+                await asyncio.to_thread(self.session_monitor.tick)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                _log("warning", f"Session monitor tick error: {exc}")
+            await asyncio.sleep(15)
 
     async def _main(self) -> None:
-        _log("info", "AlvaDeck backend initialized")
+        self._monitor_task = asyncio.create_task(self._session_monitor_loop())
+        _log("info", "AlvaDeck backend initialized (background session monitor running)")
 
     async def _unload(self) -> None:
+        if self._monitor_task is not None:
+            self._monitor_task.cancel()
+            try:
+                await self._monitor_task
+            except asyncio.CancelledError:
+                pass
+            self._monitor_task = None
         self.audio_recorder.discard()
         _log("info", "AlvaDeck backend unloading")
 
@@ -88,7 +109,21 @@ class Plugin:
         return await self._run(self.settings_store.update, patch)
 
     async def set_appid_mapping(self, steam_appid: str, game_id: str) -> dict[str, Any]:
-        return await self._run(self.settings_store.set_appid_mapping, steam_appid, game_id)
+        res = await self._run(self.settings_store.set_appid_mapping, steam_appid, game_id)
+        if res.get("ok"):
+            self.session_monitor.invalidate_mapping(steam_appid)
+            await self._run(self.session_monitor.tick)
+        return res
+
+    async def report_running_game(self, steam_appid: str = "", display_name: str = "") -> dict[str, Any]:
+        return await self._run(
+            self.session_monitor.report_from_frontend,
+            steam_appid,
+            display_name,
+        )
+
+    async def get_running_session_status(self) -> dict[str, Any]:
+        return await self._run(self.session_monitor.status)
 
     async def get_session_state(self) -> dict[str, Any]:
         def _load() -> dict[str, Any]:

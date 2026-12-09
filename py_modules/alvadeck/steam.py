@@ -404,3 +404,40 @@ def scan_local_videos(*, limit: int = 20, home_override: Path | None = None) -> 
             )
     clips.sort(key=lambda v: v.mtime, reverse=True)
     return clips[: max(1, limit)]
+
+
+STEAM_LAUNCH_APPID_RE = re.compile(rb"SteamLaunch\x00+AppId=(\d+)")
+
+
+def detect_running_steam_appid(proc_root: Path = Path("/proc")) -> str | None:
+    """Detect an actively running Steam game AppID directly from Linux /proc cmdlines.
+
+    SteamOS wraps every launched native or Proton game with:
+      reaper SteamLaunch AppId=<appid> -- ...
+    Reading /proc/<pid>/cmdline requires no root and works even when Steam CEF
+    throttles background JavaScript timers in fullscreen Gaming Mode.
+    """
+    if not proc_root.exists():
+        return None
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return None
+
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        cmdline_path = entry / "cmdline"
+        try:
+            raw = cmdline_path.read_bytes()
+        except OSError:
+            continue
+        if b"SteamLaunch" not in raw or b"AppId=" not in raw:
+            continue
+        match = STEAM_LAUNCH_APPID_RE.search(raw)
+        if not match:
+            continue
+        appid = match.group(1).decode("ascii", errors="ignore").strip()
+        if appid and appid != "0":
+            return appid
+    return None

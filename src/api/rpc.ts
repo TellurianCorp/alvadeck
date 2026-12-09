@@ -38,6 +38,16 @@ export const backend = {
     callBackend<PluginSettings>("update_settings", patch),
   setAppIdMapping: (steamAppId: string, gameId: string) =>
     callBackend<PluginSettings>("set_appid_mapping", steamAppId, gameId),
+  reportRunningGame: (steamAppId = "", displayName = "") =>
+    callBackend<{
+      active_appid: string;
+      active_name: string;
+      game_id: string;
+      elapsed_sec: number;
+      presence_sent: boolean;
+      history_sent: boolean;
+      checkin_done: boolean;
+    }>("report_running_game", steamAppId, displayName),
   getSessionState: () => callBackend<SessionState>("get_session_state"),
   deviceAuthStart: (deviceName = "Steam Deck") =>
     callBackend<DeviceAuthStartResponse>("device_auth_start", deviceName),

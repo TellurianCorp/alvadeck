@@ -26,7 +26,9 @@ from alvadeck.cloud_saves import (  # noqa: E402
 )
 from alvadeck.config import API_BASE_URL, SettingsStore, TokenStore  # noqa: E402
 from alvadeck.http_client import AlvaApiError  # noqa: E402
+from alvadeck.session_monitor import GameSessionMonitor  # noqa: E402
 from alvadeck.steam import (  # noqa: E402
+    detect_running_steam_appid,
     discover_installed_games,
     parse_screenshot_timestamp,
     read_thumbnail_data_uri,
@@ -122,6 +124,10 @@ class _MockAlvanistaServer:
                 "page": 1,
                 "page_size": 200,
             }
+        if method == "PUT" and path == "/api/v1/activity/status":
+            return 200, {"status": "ok"}
+        if method == "DELETE" and path == "/api/v1/activity/status":
+            return 204, None
         if method == "POST" and path == "/api/v1/gamers/gamer_1/history/upsert":
             return 200, {"status": "ok"}
         if method == "GET" and path == "/api/v1/gamers/gamer_1/gamelog/games/game_hades/albums":
@@ -632,6 +638,77 @@ class TestAlvaDeckBackend(unittest.TestCase):
                 put_r2 = [r for r in srv.requests if r.method == "PUT" and r.path == "/r2-presigned/vid1.mp4"][-1]
                 self.assertNotIn("authorization", put_r2.headers)
                 self.assertEqual(put_r2.headers.get("x-test-sig"), "sig123")
+        finally:
+            srv.close()
+
+    def test_background_session_monitor_and_proc_detection(self) -> None:
+        srv = _MockAlvanistaServer()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                fake_proc = root / "proc"
+                (fake_proc / "101").mkdir(parents=True)
+                (fake_proc / "101" / "cmdline").write_bytes(b"/usr/bin/python3\x00main.py\x00")
+                (fake_proc / "202").mkdir(parents=True)
+                (fake_proc / "202" / "cmdline").write_bytes(
+                    b"/home/deck/.local/share/Steam/ubuntu12_32/reaper\x00SteamLaunch\x00AppId=1145360\x00--\x00/game\x00"
+                )
+                self.assertEqual(detect_running_steam_appid(fake_proc), "1145360")
+
+                settings = SettingsStore(tmp)
+                settings.update({"auto_checkin": True, "auto_checkin_delay_min": 2})
+                tokens = TokenStore(tmp)
+                tokens.save("tok_test_abc")
+                client = AlvanistaClient(settings, tokens, api_base_url=srv.base_url)
+
+                now = [1000.0]
+                proc_state: list[str | None] = ["1145360"]
+                monitor = GameSessionMonitor(
+                    client,
+                    proc_detector=lambda: proc_state[0],
+                    clock=lambda: now[0],
+                )
+
+                # Tick 1 (t=0s): detects via /proc without any JS call, updates presence + history, no check-in yet
+                st1 = monitor.tick()
+                self.assertEqual(st1["active_appid"], "1145360")
+                self.assertEqual(st1["game_id"], "game_hades")
+                self.assertTrue(st1["presence_sent"])
+                self.assertTrue(st1["history_sent"])
+                self.assertFalse(st1["checkin_done"])
+                self.assertEqual(
+                    len([r for r in srv.requests if r.method == "POST" and r.path == "/api/v1/checkins"]),
+                    0,
+                )
+
+                # Tick 2 (t=90s): still below 2-minute threshold -> no check-in yet
+                now[0] += 90.0
+                st2 = monitor.tick()
+                self.assertFalse(st2["checkin_done"])
+
+                # Tick 3 (t=125s): past 2-minute threshold -> auto check-in fires cleanly!
+                now[0] += 35.0
+                st3 = monitor.tick()
+                self.assertTrue(st3["checkin_done"])
+                checkins = [r for r in srv.requests if r.method == "POST" and r.path == "/api/v1/checkins"]
+                self.assertEqual(len(checkins), 1)
+                chk_body = json.loads(checkins[0].body.decode("utf-8"))
+                self.assertEqual(chk_body["game_id"], "game_hades")
+                self.assertEqual(chk_body["platform"], "Steam Deck")
+                self.assertEqual(chk_body["status"], "playing")
+                self.assertEqual(chk_body["playtime_min"], 2)
+
+                # Tick 4 & 5: game exits (/proc returns None for 2 ticks) -> presence cleared
+                proc_state[0] = None
+                now[0] += 15.0
+                monitor.tick()  # grace tick 1
+                self.assertEqual(monitor.status()["active_appid"], "1145360")
+                now[0] += 15.0
+                st_end = monitor.tick()  # grace tick 2 -> ends session
+                self.assertEqual(st_end["active_appid"], "")
+                self.assertTrue(
+                    any(r.method == "DELETE" and r.path == "/api/v1/activity/status" for r in srv.requests)
+                )
         finally:
             srv.close()
 

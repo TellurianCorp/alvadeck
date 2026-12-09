@@ -11,7 +11,7 @@ import { SettingsTab } from "./components/SettingsTab";
 import { SocialTab } from "./components/SocialTab";
 import { SyncTab } from "./components/SyncTab";
 import { createTranslator, resolveLocale } from "./i18n";
-import { readMainRunningApp, useRunningGame } from "./steam/runningGame";
+import { readMainRunningApp, subscribeAppLifetime, useRunningGame } from "./steam/runningGame";
 import { alvaTheme } from "./theme";
 import type { PluginSettings, ResolvedGame, SessionState } from "./types";
 
@@ -190,123 +190,63 @@ function AlvaDeckApp() {
 }
 
 /**
- * Background monitor: keeps Alvanista live presence and play history in sync
- * as the player launches and closes games on Steam Deck, even while the Quick
- * Access Menu is closed.
+ * Background bridge: forwards native SteamClient app lifetime events (plus a
+ * lightweight fallback poll) to the Python backend's GameSessionMonitor.
  *
- * Automatic writes target only the play-history axis (history/upsert) and
- * never modify collection possession/ownership.
+ * The actual delay timer, /proc SteamLaunch fallback, live presence, play
+ * history sync, and deduplicated auto check-in run inside Decky Loader's
+ * Python daemon (plugin_loader.service) so Steam CEF background timer
+ * throttling never blocks check-ins while playing fullscreen.
  */
 function startGameWatcher(): () => void {
-  let lastAppId: string | null = null;
-  let sessionStartMs = 0;
-  let autoCheckedInAppId: string | null = null;
-  let lastAutoCheckProbeMs = 0;
-  let resolvedSession: {
-    appid: string;
-    gameId: string;
-    gameTitle: string;
-    coverUrl: string;
-  } | null = null;
+  let lastReportedKey = "__uninitialized__";
+  let consecutiveNullPolls = 0;
   let stopped = false;
-  let ticking = false;
 
-  const tick = async () => {
-    if (stopped || ticking) return;
-    ticking = true;
-    try {
-      const current = readMainRunningApp();
-      const currentId = current?.appid ?? null;
-
-      // Case 1: Game changed (launched or closed)
-      if (currentId !== lastAppId) {
-        const prevId = lastAppId;
-        lastAppId = currentId;
-        sessionStartMs = current ? Date.now() : 0;
-        autoCheckedInAppId = null;
-        lastAutoCheckProbeMs = 0;
-        resolvedSession = null;
-
-        const state = await backend.getSessionState();
-        if (!state.authenticated) return;
-
-        if (current) {
-          const resolved = await backend
-            .resolveSteamGame(current.appid, current.displayName)
-            .catch(() => null);
-          const gameId = resolved?.game_id ?? "";
-          const gameTitle = resolved?.title || current.displayName;
-          const coverUrl = resolved?.cover_url ?? "";
-          resolvedSession = { appid: current.appid, gameId, gameTitle, coverUrl };
-
-          if (state.settings.auto_presence) {
-            await backend.setPlayingStatus(gameId, gameTitle, "", 4).catch(() => undefined);
-          }
-          if (state.settings.auto_history_sync && gameId) {
-            await backend
-              .upsertHistory(gameId, "playing", gameTitle, null, null, null, "checkin")
-              .catch(() => undefined);
-          }
-        } else if (prevId && state.settings.auto_presence) {
-          await backend.clearMyStatus().catch(() => undefined);
-        }
-        return;
+  const pushState = (app: { appid: string; displayName: string } | null, force = false) => {
+    if (stopped) return;
+    const appid = app?.appid ?? "";
+    const name = app?.displayName ?? "";
+    const key = `${appid}|${name}`;
+    if (!force && key === lastReportedKey) return;
+    lastReportedKey = key;
+    void backend.reportRunningGame(appid, name).catch(() => {
+      // Allow retry on the next poll tick if the RPC failed transiently
+      if (lastReportedKey === key) {
+        lastReportedKey = "__retry__";
       }
-
-      // Case 2: Same game still running — check if auto check-in delay has elapsed
-      if (current && currentId && autoCheckedInAppId !== currentId && sessionStartMs > 0) {
-        const now = Date.now();
-        // Probe settings at most once every 30s while waiting for the delay threshold
-        if (now - lastAutoCheckProbeMs < 30_000) {
-          return;
-        }
-        lastAutoCheckProbeMs = now;
-
-        const state = await backend.getSessionState();
-        if (!state.authenticated || !state.settings.auto_checkin) {
-          return;
-        }
-        const delayMin = Math.max(1, Math.min(60, Number(state.settings.auto_checkin_delay_min) || 5));
-        const elapsedMs = now - sessionStartMs;
-        if (elapsedMs < delayMin * 60_000) {
-          return;
-        }
-
-        // Resolve game now if initial lookup didn't find a game_id yet
-        let session = resolvedSession;
-        if (!session || session.appid !== currentId || !session.gameId) {
-          const resolved = await backend
-            .resolveSteamGame(current.appid, current.displayName)
-            .catch(() => null);
-          session = {
-            appid: current.appid,
-            gameId: resolved?.game_id ?? "",
-            gameTitle: resolved?.title || current.displayName,
-            coverUrl: resolved?.cover_url ?? "",
-          };
-          resolvedSession = session;
-        }
-
-        autoCheckedInAppId = currentId;
-        if (session.gameId) {
-          const elapsedMin = Math.max(delayMin, Math.floor(elapsedMs / 60_000));
-          await backend
-            .autoCheckInGame(session.gameId, session.gameTitle, session.coverUrl, elapsedMin)
-            .catch(() => undefined);
-        }
-      }
-    } catch {
-      /* background sync is best-effort */
-    } finally {
-      ticking = false;
-    }
+    });
   };
 
-  const timer = setInterval(() => void tick(), 5000);
-  void tick();
+  // Instant launch/exit notifications from SteamClient.GameSessions
+  const unsubLifetime = subscribeAppLifetime((app) => {
+    consecutiveNullPolls = 0;
+    pushState(app, true);
+  });
+
+  // Fallback poll (tolerates 1 transient null flicker during Proton handoffs)
+  const poll = () => {
+    if (stopped) return;
+    const current = readMainRunningApp();
+    if (!current) {
+      consecutiveNullPolls += 1;
+      if (lastReportedKey !== "|" && consecutiveNullPolls < 2) {
+        return;
+      }
+      pushState(null);
+      return;
+    }
+    consecutiveNullPolls = 0;
+    pushState(current);
+  };
+
+  // Immediately report whatever is already running when Decky loads
+  pushState(readMainRunningApp(), true);
+  const timer = setInterval(poll, 10_000);
 
   return () => {
     stopped = true;
+    unsubLifetime();
     clearInterval(timer);
   };
 }
