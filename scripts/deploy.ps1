@@ -1,5 +1,5 @@
 param(
-    [string]$DeckHost = "192.168.0.36",
+    [string]$DeckHost = "steamdeck.local",
     [string]$DeckUser = "deck",
     [switch]$SkipBuild,
     [switch]$ZipOnly
