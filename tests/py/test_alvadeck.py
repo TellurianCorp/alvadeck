@@ -836,11 +836,30 @@ class ConsoleCollectionRegistrationTests(unittest.TestCase):
             (dmi_lcd / "sys_vendor").write_text("Valve\n", encoding="utf-8")
             (dmi_lcd / "product_name").write_text("Jupiter\n", encoding="utf-8")
             (dmi_lcd / "product_serial").write_text("FVAA21009999\n", encoding="utf-8")
-            hw_lcd = detect_deck_hardware(dmi_dir=dmi_lcd)
+            hw_lcd = detect_deck_hardware(dmi_dir=dmi_lcd, steam_logs_dir=Path(tmp) / "no_logs")
             self.assertEqual(hw_lcd.name, "Steam Deck")
             self.assertEqual(hw_lcd.model_number, "Jupiter")
             self.assertEqual(hw_lcd.year, 2022)
             self.assertEqual(hw_lcd.serial_number, "FVAA21009999")
+
+            # Fallback to Steam's user-readable steamui_system.txt when DMI product_serial is unreadable (no wheel group)
+            dmi_nowheel = Path(tmp) / "dmi_nowheel"
+            dmi_nowheel.mkdir()
+            (dmi_nowheel / "sys_vendor").write_text("Valve\n", encoding="utf-8")
+            (dmi_nowheel / "product_name").write_text("Jupiter\n", encoding="utf-8")
+            logs_dir = Path(tmp) / "steam_logs"
+            logs_dir.mkdir()
+            (logs_dir / "steamui_system.txt").write_text(
+                "[2026-12-07 23:26:07] System details: vendor:Valve device:FVAA22914AE5 "
+                "codename:holo variant:steamdeck version:3.9.5 build:20261023.100 "
+                "bios:F7A0133 hardware:'SteamDeck' cef_debugging:0\n",
+                encoding="utf-8",
+            )
+            hw_from_log = detect_deck_hardware(dmi_dir=dmi_nowheel, steam_logs_dir=logs_dir)
+            self.assertEqual(hw_from_log.name, "Steam Deck")
+            self.assertEqual(hw_from_log.model_number, "Jupiter")
+            self.assertEqual(hw_from_log.serial_number, "FVAA22914AE5")
+            self.assertEqual(hw_from_log.bios_version, "F7A0133")
 
     def test_register_deck_console_idempotent_create_update_and_multi_deck(self) -> None:
         consoles_store: list[dict[str, Any]] = []

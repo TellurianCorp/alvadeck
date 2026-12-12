@@ -9,10 +9,17 @@ Never requires root privileges and never returns generic OEM placeholder serials
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
+import re
 from typing import Any
 
 DEFAULT_DMI_DIR = Path("/sys/class/dmi/id")
+
+_STEAMUI_SYSTEM_RE = re.compile(
+    r"System details:.*\bvendor:(?P<vendor>[^\s]+).*\bdevice:(?P<device>[^\s]+)(?:.*\bbios:(?P<bios>[^\s]+))?",
+    re.IGNORECASE,
+)
 
 _PLACEHOLDER_SERIALS = {
     "",
@@ -114,6 +121,53 @@ def _read_dmi_file(dmi_dir: Path, name: str) -> str:
         return ""
 
 
+def _default_steam_logs_dirs() -> list[Path]:
+    home = Path(os.environ.get("DECKY_USER_HOME") or os.path.expanduser("~"))
+    candidates = [
+        home / ".local" / "share" / "Steam" / "logs",
+        home / ".steam" / "steam" / "logs",
+        Path("/home/deck/.local/share/Steam/logs"),
+        Path("/home/deck/.steam/steam/logs"),
+    ]
+    seen: set[str] = set()
+    out: list[Path] = []
+    for p in candidates:
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def _read_steamui_system_log(logs_dir: Path | None) -> tuple[str, str, str]:
+    """Read (vendor, serial, bios) from Steam's own user-readable steamui_system.txt.
+
+    Decky Loader drops supplementary groups (such as ``wheel``) when spawning
+    non-root plugins, which causes ``/sys/class/dmi/id/product_serial`` (0440
+    ``root:wheel`` on SteamOS) to raise PermissionError. Steam itself logs the
+    exact device serial and BIOS on every boot into ``steamui_system.txt``
+    (owned by ``deck:deck``).
+    """
+    dirs = [logs_dir] if logs_dir is not None else _default_steam_logs_dirs()
+    for base in dirs:
+        for filename in ("steamui_system.txt", "steamui_system.previous.txt"):
+            path = base / filename
+            try:
+                text = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            last_match: re.Match[str] | None = None
+            for match in _STEAMUI_SYSTEM_RE.finditer(text):
+                last_match = match
+            if last_match is not None:
+                vendor = _clean_text(last_match.group("vendor"))
+                serial = clean_serial(last_match.group("device"))
+                bios = _clean_text(last_match.group("bios") or "")
+                if serial or bios or vendor:
+                    return vendor, serial, bios
+    return "", "", ""
+
+
 def detect_deck_hardware(
     *,
     serial_hint: str = "",
@@ -121,6 +175,7 @@ def detect_deck_hardware(
     os_name: str = "",
     hostname: str = "",
     dmi_dir: Path | str = DEFAULT_DMI_DIR,
+    steam_logs_dir: Path | str | None = None,
 ) -> DeckHardwareInfo:
     """Detect Steam Deck model (LCD/OLED), manufacturer, and serial number."""
     base = Path(dmi_dir)
@@ -130,14 +185,21 @@ def detect_deck_hardware(
     product_version = _clean_text(_read_dmi_file(base, "product_version"))
     dmi_bios = _clean_text(_read_dmi_file(base, "bios_version"))
 
-    resolved_bios = _clean_text(bios_version) or dmi_bios
+    log_vendor, log_serial, log_bios = _read_steamui_system_log(
+        Path(steam_logs_dir) if steam_logs_dir is not None else None
+    )
+    if not sys_vendor and log_vendor:
+        sys_vendor = log_vendor
+
+    resolved_bios = _clean_text(bios_version) or dmi_bios or log_bios
     bios_upper = resolved_bios.upper()
 
-    # Priority: SteamClient.Settings.GetRegisteredSteamDeck() -> DMI product_serial -> board_serial
+    # Priority: SteamClient.Settings.GetRegisteredSteamDeck() -> DMI -> steamui_system.txt
     resolved_serial = (
         clean_serial(serial_hint)
         or clean_serial(_read_dmi_file(base, "product_serial"))
         or clean_serial(_read_dmi_file(base, "board_serial"))
+        or log_serial
     )
 
     combined_board = f"{product_name} {board_name}".lower()
