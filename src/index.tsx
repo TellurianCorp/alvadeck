@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { definePlugin, toaster } from "@decky/api";
 import { DialogButton, Focusable, PanelSection, PanelSectionRow, staticClasses } from "@decky/ui";
 import { backend } from "./api/rpc";
@@ -12,6 +12,7 @@ import { SettingsTab } from "./components/SettingsTab";
 import { SocialTab } from "./components/SocialTab";
 import { SyncTab } from "./components/SyncTab";
 import { createTranslator, resolveLocale } from "./i18n";
+import { readSteamDeckHardwareHints } from "./steam/hardwareInfo";
 import {
   readMainRunningApp,
   subscribeAchievementUnlocked,
@@ -29,6 +30,7 @@ function AlvaDeckApp() {
   const [activeTab, setActiveTab] = useState<MainTab>("now");
   const [matchedGame, setMatchedGame] = useState<ResolvedGame | null>(null);
   const [unreadCount, setUnreadCount] = useState<number>(0);
+  const registeredConsoleForUserRef = useRef<string>("");
 
   const runningApp = useRunningGame(3000);
 
@@ -58,6 +60,63 @@ function AlvaDeckApp() {
   useEffect(() => {
     void refreshSession();
   }, [refreshSession]);
+
+  // Automatically register this Steam Deck (and its private serial) in the
+  // user's Alvanista Consoles collection once per authenticated account.
+  useEffect(() => {
+    if (!session?.authenticated || !session.me) {
+      registeredConsoleForUserRef.current = "";
+      return;
+    }
+    if (session.settings.auto_register_console === false) {
+      return;
+    }
+    const accountKey = session.me.gamer_id || session.me.user_id || session.me.alva_id;
+    if (!accountKey || registeredConsoleForUserRef.current === accountKey) {
+      return;
+    }
+    registeredConsoleForUserRef.current = accountKey;
+    let alive = true;
+    void (async () => {
+      try {
+        const hw = await readSteamDeckHardwareHints();
+        const res = await backend.registerDeckConsole(
+          hw.serialNumber,
+          hw.biosVersion,
+          hw.osName,
+          hw.hostname,
+          false,
+        );
+        if (
+          alive &&
+          session.settings.show_toasts !== false &&
+          (res.status === "created" || res.status === "updated_serial")
+        ) {
+          const consoleName = res.name || "Steam Deck";
+          toaster.toast({
+            title: "AlvaDeck",
+            body:
+              res.status === "updated_serial"
+                ? t("settings.consoleToastUpdated", { name: consoleName })
+                : t("settings.consoleToastAdded", { name: consoleName }),
+            logo: <BrandSymbol size={24} />,
+            duration: 4000,
+          });
+        }
+      } catch {
+        /* console collection registration is best-effort */
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [
+    session?.authenticated,
+    session?.me,
+    session?.settings.auto_register_console,
+    session?.settings.show_toasts,
+    t,
+  ]);
 
   // Resolve the currently running Steam game against Alvanista's catalog
   useEffect(() => {

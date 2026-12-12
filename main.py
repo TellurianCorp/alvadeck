@@ -177,6 +177,23 @@ class Plugin:
     async def logout(self) -> dict[str, Any]:
         return await self._run(self.client.logout)
 
+    async def register_deck_console(
+        self,
+        serial_number: str = "",
+        bios_version: str = "",
+        os_name: str = "",
+        hostname: str = "",
+        force: bool = False,
+    ) -> dict[str, Any]:
+        return await self._run(
+            self.client.register_deck_console,
+            serial_number=serial_number,
+            bios_version=bios_version,
+            os_name=os_name,
+            hostname=hostname,
+            force=bool(force),
+        )
+
     # ── Game Resolution & SteamOS Local Data ────────────────────────────
 
     async def resolve_steam_game(self, steam_appid: str, game_name: str = "") -> dict[str, Any]:

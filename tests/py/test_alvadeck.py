@@ -799,5 +799,161 @@ class TestAlvaDeckBackend(unittest.TestCase):
             srv.close()
 
 
+class ConsoleCollectionRegistrationTests(unittest.TestCase):
+    def test_detect_deck_hardware_models_and_serial_sanitization(self) -> None:
+        from alvadeck.hardware import clean_serial, detect_deck_hardware, mask_serial
+
+        self.assertEqual(clean_serial("To be filled by O.E.M."), "")
+        self.assertEqual(clean_serial("00000000"), "")
+        self.assertEqual(clean_serial("FXAA41201234"), "FXAA41201234")
+        self.assertEqual(mask_serial("FXAA41201234"), "FXAA••••1234")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dmi = Path(tmp) / "dmi_oled"
+            dmi.mkdir()
+            (dmi / "sys_vendor").write_text("Valve\n", encoding="utf-8")
+            (dmi / "product_name").write_text("Galileo\n", encoding="utf-8")
+            (dmi / "board_name").write_text("Galileo\n", encoding="utf-8")
+            (dmi / "product_version").write_text("1\n", encoding="utf-8")
+            (dmi / "product_serial").write_text("To be filled by O.E.M.\n", encoding="utf-8")
+
+            hw_oled = detect_deck_hardware(
+                serial_hint="FXAA41201234",
+                bios_version="F7G0112",
+                os_name="SteamOS 3.6",
+                dmi_dir=dmi,
+            )
+            self.assertEqual(hw_oled.name, "Steam Deck OLED")
+            self.assertEqual(hw_oled.manufacturer, "Valve")
+            self.assertEqual(hw_oled.model_number, "Galileo")
+            self.assertEqual(hw_oled.year, 2023)
+            self.assertEqual(hw_oled.serial_number, "FXAA41201234")
+            self.assertTrue(hw_oled.is_steam_deck)
+
+            # LCD detected via Jupiter DMI + DMI serial fallback when serial_hint is empty
+            dmi_lcd = Path(tmp) / "dmi_lcd"
+            dmi_lcd.mkdir()
+            (dmi_lcd / "sys_vendor").write_text("Valve\n", encoding="utf-8")
+            (dmi_lcd / "product_name").write_text("Jupiter\n", encoding="utf-8")
+            (dmi_lcd / "product_serial").write_text("FVAA21009999\n", encoding="utf-8")
+            hw_lcd = detect_deck_hardware(dmi_dir=dmi_lcd)
+            self.assertEqual(hw_lcd.name, "Steam Deck")
+            self.assertEqual(hw_lcd.model_number, "Jupiter")
+            self.assertEqual(hw_lcd.year, 2022)
+            self.assertEqual(hw_lcd.serial_number, "FVAA21009999")
+
+    def test_register_deck_console_idempotent_create_update_and_multi_deck(self) -> None:
+        consoles_store: list[dict[str, Any]] = []
+        created_payloads: list[dict[str, Any]] = []
+        updated_payloads: list[tuple[str, dict[str, Any]]] = []
+
+        class _ConsoleMockServer(_MockAlvanistaServer):
+            def dispatch(self, method: str, path: str, body: bytes) -> tuple[int, Any]:
+                route = path.split("?", 1)[0]
+                if route == "/api/v1/auth/me":
+                    return 200, {"user_id": "u_1", "alva_id": "alva_1"}
+                if route == "/api/v1/users/u_1/gamer":
+                    return 200, {"gamer_id": "g_1", "username": "Toy"}
+                if route == "/api/v1/hardware":
+                    return 200, {
+                        "items": [
+                            {
+                                "id": "11111111-2222-3333-4444-555555555555",
+                                "name": "Steam Deck OLED",
+                                "manufacturer": "Valve",
+                            }
+                        ]
+                    }
+                if route == "/api/v1/gamers/g_1/collection/consoles" and method == "GET":
+                    return 200, {"entries": list(consoles_store), "total": len(consoles_store)}
+                if route == "/api/v1/gamers/g_1/collection/consoles" and method == "POST":
+                    payload = json.loads(body.decode("utf-8"))
+                    created_payloads.append(payload)
+                    entry = {"id": f"con_{len(consoles_store) + 1}", **payload}
+                    consoles_store.append(entry)
+                    return 201, entry
+                if route.startswith("/api/v1/gamers/g_1/collection/consoles/") and method == "PUT":
+                    entry_id = route.rsplit("/", 1)[-1]
+                    payload = json.loads(body.decode("utf-8"))
+                    updated_payloads.append((entry_id, payload))
+                    for entry in consoles_store:
+                        if entry["id"] == entry_id:
+                            entry.update(payload)
+                            return 200, entry
+                    return 404, {"error": "not found"}
+                return 404, {"error": f"unhandled {method} {path}"}
+
+        srv = _ConsoleMockServer()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                dmi = root / "dmi"
+                dmi.mkdir()
+                (dmi / "sys_vendor").write_text("Valve\n", encoding="utf-8")
+                (dmi / "product_name").write_text("Galileo\n", encoding="utf-8")
+
+                settings = SettingsStore(root / "cfg")
+                tokens = TokenStore(root / "cfg")
+                tokens.save("tok_console")
+                client = AlvanistaClient(settings, tokens, api_base_url=srv.base_url)
+
+                # 1. Empty collection -> creates Steam Deck OLED with serial + hardware_id
+                r1 = client.register_deck_console(
+                    serial_number="FXAA41201234",
+                    bios_version="F7G0112",
+                    dmi_dir=dmi,
+                )
+                self.assertEqual(r1["status"], "created")
+                self.assertEqual(r1["name"], "Steam Deck OLED")
+                self.assertEqual(r1["serial_masked"], "FXAA••••1234")
+                self.assertEqual(len(created_payloads), 1)
+                self.assertEqual(created_payloads[0]["serial_number"], "FXAA41201234")
+                self.assertEqual(created_payloads[0]["manufacturer"], "Valve")
+                self.assertEqual(created_payloads[0]["model_number"], "Galileo")
+                self.assertEqual(created_payloads[0]["year"], 2023)
+                self.assertEqual(created_payloads[0]["ownership"], "owned")
+                self.assertEqual(created_payloads[0]["hardware_id"], "11111111-2222-3333-4444-555555555555")
+
+                # 2. Force re-run with same serial -> already_registered, zero duplicate POSTs
+                r2 = client.register_deck_console(
+                    serial_number="fxaa41201234",
+                    force=True,
+                    dmi_dir=dmi,
+                )
+                self.assertEqual(r2["status"], "already_registered")
+                self.assertEqual(len(created_payloads), 1)
+
+                # 3. Second physical Deck with DIFFERENT serial -> adds second entry
+                r3 = client.register_deck_console(
+                    serial_number="FVAA99998888",
+                    bios_version="F7A0121",
+                    force=True,
+                    dmi_dir=root / "missing_dmi",
+                )
+                self.assertEqual(r3["status"], "created")
+                self.assertEqual(r3["name"], "Steam Deck")
+                self.assertEqual(len(created_payloads), 2)
+
+                # 4. Existing manual Steam Deck entry with NO serial -> backfills serial via PUT
+                consoles_store.clear()
+                consoles_store.append({"id": "con_manual", "name": "Steam Deck", "serial_number": None})
+                client.invalidate_caches()
+                r4 = client.register_deck_console(
+                    serial_number="FXAA77776666",
+                    dmi_dir=dmi,
+                )
+                self.assertEqual(r4["status"], "updated_serial")
+                self.assertEqual(r4["entry_id"], "con_manual")
+                self.assertEqual(len(updated_payloads), 1)
+                self.assertEqual(updated_payloads[0][1]["serial_number"], "FXAA77776666")
+
+                # 5. Respects auto_register_console=False unless force=True
+                settings.update({"auto_register_console": False})
+                r5 = client.register_deck_console(serial_number="FXAA00001111", dmi_dir=dmi)
+                self.assertEqual(r5["status"], "disabled")
+        finally:
+            srv.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,7 @@ import type {
   CheckInStatus,
   CheckInUploadResult,
   CloudSaveOverview,
+  DeckConsoleRegistrationResult,
   DeviceAuthPollResponse,
   DeviceAuthStartResponse,
   GameCompanionData,
@@ -74,6 +75,21 @@ export const backend = {
   saveSessionToken: (token: string) =>
     callBackend<{ authenticated: boolean }>("save_session_token", token),
   logout: () => callBackend<{ authenticated: boolean }>("logout"),
+  registerDeckConsole: (
+    serialNumber = "",
+    biosVersion = "",
+    osName = "",
+    hostname = "",
+    force = false,
+  ) =>
+    callBackend<DeckConsoleRegistrationResult>(
+      "register_deck_console",
+      serialNumber,
+      biosVersion,
+      osName,
+      hostname,
+      force,
+    ),
 
   // Game resolution & Steam local files
   resolveSteamGame: (steamAppId: string, gameName = "") =>

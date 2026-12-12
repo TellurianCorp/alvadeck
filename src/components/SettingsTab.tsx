@@ -10,6 +10,7 @@ import { AlvaDeckError, backend } from "../api/rpc";
 import { gameCompanionCache } from "../cache/gameCompanionCache";
 import { socialCache } from "../cache/socialCache";
 import { alvaTheme } from "../theme";
+import { readSteamDeckHardwareHints } from "../steam/hardwareInfo";
 import { BrandedQR, buildGamerCardUrl } from "./BrandedQR";
 import type {
   LanguageSetting,
@@ -39,6 +40,8 @@ export function SettingsTab({
   const [errorMsg, setErrorMsg] = useState<string>("");
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
+  const [syncingConsole, setSyncingConsole] = useState<boolean>(false);
+  const [consoleStatusMsg, setConsoleStatusMsg] = useState<string>("");
 
   const runUpdateCheck = useCallback(async (force = false) => {
     setCheckingUpdate(true);
@@ -66,6 +69,35 @@ export function SettingsTab({
       setErrorMsg(err instanceof AlvaDeckError ? err.message : t("common.errorGeneric"));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSyncConsoleNow = async () => {
+    setSyncingConsole(true);
+    setConsoleStatusMsg("");
+    setErrorMsg("");
+    try {
+      const hw = await readSteamDeckHardwareHints();
+      const res = await backend.registerDeckConsole(
+        hw.serialNumber,
+        hw.biosVersion,
+        hw.osName,
+        hw.hostname,
+        true,
+      );
+      const name = res.name || "Steam Deck";
+      const serialSuffix = res.serial_masked ? ` (${res.serial_masked})` : "";
+      if (res.status === "created") {
+        setConsoleStatusMsg(t("settings.consoleSyncCreated", { name: `${name}${serialSuffix}` }));
+      } else if (res.status === "updated_serial") {
+        setConsoleStatusMsg(t("settings.consoleSyncUpdated", { name: `${name}${serialSuffix}` }));
+      } else {
+        setConsoleStatusMsg(t("settings.consoleSyncExists", { name: `${name}${serialSuffix}` }));
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof AlvaDeckError ? err.message : t("common.errorGeneric"));
+    } finally {
+      setSyncingConsole(false);
     }
   };
 
@@ -208,6 +240,28 @@ export function SettingsTab({
             onChange={(val) => void patchSetting({ auto_sync_achievements: val })}
           />
         </PanelSectionRow>
+        <PanelSectionRow>
+          <ToggleField
+            label={t("settings.autoRegisterConsole")}
+            description={t("settings.autoRegisterConsoleDesc")}
+            checked={settings.auto_register_console !== false}
+            onChange={(val) => void patchSetting({ auto_register_console: val })}
+          />
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            disabled={syncingConsole}
+            onClick={() => void handleSyncConsoleNow()}
+          >
+            {syncingConsole ? t("common.loading") : t("settings.syncConsoleNow")}
+          </ButtonItem>
+        </PanelSectionRow>
+        {consoleStatusMsg && (
+          <PanelSectionRow>
+            <div style={{ fontSize: 11, color: alvaTheme.emerald }}>{consoleStatusMsg}</div>
+          </PanelSectionRow>
+        )}
         <PanelSectionRow>
           <ToggleField
             label={t("settings.showToasts")}

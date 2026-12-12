@@ -21,6 +21,7 @@ export interface PluginSettings {
   auto_checkin_delay_min: number;
   auto_upload_screenshots: boolean;
   auto_sync_achievements: boolean;
+  auto_register_console: boolean;
   show_toasts: boolean;
   default_visibility: Visibility;
   default_screenshot_target: ScreenshotTarget;
@@ -60,6 +61,15 @@ export interface DeviceAuthStartResponse {
 export interface DeviceAuthPollResponse {
   status: "pending" | "approved" | "expired";
   authenticated?: boolean;
+}
+
+export interface DeckConsoleRegistrationResult {
+  status: "created" | "updated_serial" | "already_registered" | "disabled";
+  entry_id?: string;
+  name?: string;
+  model_number?: string;
+  has_serial: boolean;
+  serial_masked?: string;
 }
 
 export interface ResolvedGame {

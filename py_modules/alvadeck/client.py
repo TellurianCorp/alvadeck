@@ -29,6 +29,7 @@ from .cloud_saves import (
     validate_retroarch_config_path,
 )
 from .config import API_BASE_URL, SaveDeviceStore, SettingsStore, TokenStore
+from .hardware import clean_serial, detect_deck_hardware, mask_serial
 from .http_client import AlvaApiError, HttpClient
 from .steam import validate_screenshot_path, validate_video_path
 
@@ -65,6 +66,7 @@ class AlvanistaClient:
         self._synced_steam_map: dict[str, dict[str, Any]] | None = None
         self._appid_lookup_cache: dict[str, dict[str, Any] | None] = {}
         self._update_cache: tuple[float, dict[str, Any]] | None = None
+        self._console_sync_cache: dict[str, dict[str, Any]] = {}
 
     def _http(self) -> HttpClient:
         cfg = self.settings.load()
@@ -82,6 +84,7 @@ class AlvanistaClient:
         self._identity_cache = None
         self._synced_steam_map = None
         self._appid_lookup_cache.clear()
+        self._console_sync_cache.clear()
 
     # ── Authentication ──────────────────────────────────────────────────
 
@@ -1645,3 +1648,205 @@ class AlvanistaClient:
         token = self._require_token()
         self._http().request_json("POST", "/api/v1/notifications/read-all", token=token)
         return {"ok": True}
+
+    # ── Console Collection (Steam Deck Auto-Registration) ───────────────
+
+    def list_consoles(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        token = self._require_token()
+        gamer_id = self._require_gamer_id()
+        resp = self._http().request_json(
+            "GET",
+            f"/api/v1/gamers/{urllib.parse.quote(gamer_id, safe='')}/collection/consoles",
+            token=token,
+            query={"limit": max(1, min(200, int(limit)))},
+        )
+        if isinstance(resp, dict) and isinstance(resp.get("entries"), list):
+            return [e for e in resp["entries"] if isinstance(e, dict)]
+        if isinstance(resp, list):
+            return [e for e in resp if isinstance(e, dict)]
+        return []
+
+    def _find_hardware_catalog_id(self, name: str, manufacturer: str) -> str | None:
+        """Best-effort lookup in Alvanista Hardware Wiki to link hardware_id when available."""
+        try:
+            resp = self._http().request_json(
+                "GET",
+                "/api/v1/hardware",
+                query={"q": name, "limit": 10},
+            )
+        except AlvaApiError:
+            return None
+        items = resp.get("items") if isinstance(resp, dict) else None
+        if not isinstance(items, list):
+            return None
+        target_name = name.strip().lower()
+        target_mfg = manufacturer.strip().lower()
+        fallback_id: str | None = None
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            item_id = str(item.get("id") or "").strip()
+            if not item_id:
+                continue
+            item_name = str(item.get("name") or "").strip().lower()
+            item_mfg = str(item.get("manufacturer") or "").strip().lower()
+            if item_name == target_name and (not target_mfg or item_mfg == target_mfg):
+                return item_id
+            if "steam deck" in item_name and (not target_mfg or item_mfg == target_mfg):
+                fallback_id = fallback_id or item_id
+        return fallback_id
+
+    def register_deck_console(
+        self,
+        *,
+        serial_number: str = "",
+        bios_version: str = "",
+        os_name: str = "",
+        hostname: str = "",
+        force: bool = False,
+        dmi_dir: Path | str | None = None,
+    ) -> dict[str, Any]:
+        """Idempotently register this Steam Deck (and its private serial) in the user's Consoles collection."""
+        cfg = self.settings.load()
+        if not force and not bool(cfg.get("auto_register_console", True)):
+            return {"status": "disabled", "has_serial": False}
+
+        token = self._require_token()
+        gamer_id = self._require_gamer_id()
+        detect_kwargs: dict[str, Any] = {
+            "serial_hint": serial_number,
+            "bios_version": bios_version,
+            "os_name": os_name,
+            "hostname": hostname,
+        }
+        if dmi_dir is not None:
+            detect_kwargs["dmi_dir"] = dmi_dir
+        hw = detect_deck_hardware(**detect_kwargs)
+
+        cache_key = f"{gamer_id}:{hw.serial_number.lower() or hw.model_number.lower() or hw.name.lower()}"
+        if not force and cache_key in self._console_sync_cache:
+            return dict(self._console_sync_cache[cache_key])
+
+        existing = self.list_consoles(limit=200)
+        norm_serial = hw.serial_number.strip().lower()
+        encoded_gamer = urllib.parse.quote(gamer_id, safe="")
+
+        def _is_matching_deck_entry(entry: dict[str, Any]) -> bool:
+            ename = str(entry.get("name") or "").strip().lower()
+            emfg = str(entry.get("manufacturer") or "").strip().lower()
+            emodel = str(entry.get("model_number") or "").strip().lower()
+            if hw.is_steam_deck:
+                if "steam deck" in ename or "steamdeck" in ename:
+                    return True
+                if emfg == "valve" and emodel in ("jupiter", "galileo"):
+                    return True
+                return False
+            return ename == hw.name.strip().lower() and (not emfg or emfg == hw.manufacturer.strip().lower())
+
+        # 1. Exact serial match -> already registered, never duplicate.
+        if norm_serial:
+            for entry in existing:
+                existing_serial = clean_serial(str(entry.get("serial_number") or ""))
+                if existing_serial and existing_serial.lower() == norm_serial:
+                    result = {
+                        "status": "already_registered",
+                        "entry_id": str(entry.get("id") or ""),
+                        "name": str(entry.get("name") or hw.name),
+                        "model_number": str(entry.get("model_number") or hw.model_number),
+                        "has_serial": True,
+                        "serial_masked": mask_serial(existing_serial),
+                    }
+                    self._console_sync_cache[cache_key] = dict(result)
+                    return result
+
+        # 2. Existing Steam Deck entry without serial -> backfill private serial_number instead of duplicating.
+        if norm_serial:
+            for entry in existing:
+                if not _is_matching_deck_entry(entry):
+                    continue
+                existing_serial = clean_serial(str(entry.get("serial_number") or ""))
+                if not existing_serial:
+                    entry_id = str(entry.get("id") or "").strip()
+                    if entry_id:
+                        update_payload: dict[str, Any] = {"serial_number": hw.serial_number}
+                        if not entry.get("manufacturer") and hw.manufacturer:
+                            update_payload["manufacturer"] = hw.manufacturer
+                        if not entry.get("model_number") and hw.model_number:
+                            update_payload["model_number"] = hw.model_number
+                        if not entry.get("year") and hw.year:
+                            update_payload["year"] = hw.year
+                        updated = self._http().request_json(
+                            "PUT",
+                            f"/api/v1/gamers/{encoded_gamer}/collection/consoles/{urllib.parse.quote(entry_id, safe='')}",
+                            token=token,
+                            json_body=update_payload,
+                        )
+                        result = {
+                            "status": "updated_serial",
+                            "entry_id": str(
+                                (updated.get("id") if isinstance(updated, dict) else None) or entry_id
+                            ),
+                            "name": str(
+                                (updated.get("name") if isinstance(updated, dict) else None)
+                                or entry.get("name")
+                                or hw.name
+                            ),
+                            "model_number": str(
+                                (updated.get("model_number") if isinstance(updated, dict) else None)
+                                or hw.model_number
+                            ),
+                            "has_serial": True,
+                            "serial_masked": mask_serial(hw.serial_number),
+                        }
+                        self._console_sync_cache[cache_key] = dict(result)
+                        return result
+
+        # 3. No serial available, but a Steam Deck entry already exists -> avoid serial-less duplicates.
+        if not norm_serial:
+            for entry in existing:
+                if _is_matching_deck_entry(entry):
+                    existing_serial = clean_serial(str(entry.get("serial_number") or ""))
+                    result = {
+                        "status": "already_registered",
+                        "entry_id": str(entry.get("id") or ""),
+                        "name": str(entry.get("name") or hw.name),
+                        "model_number": str(entry.get("model_number") or hw.model_number),
+                        "has_serial": bool(existing_serial),
+                        "serial_masked": mask_serial(existing_serial),
+                    }
+                    self._console_sync_cache[cache_key] = dict(result)
+                    return result
+
+        # 4. Create new console entry in the user's Consoles collection.
+        payload: dict[str, Any] = {
+            "name": hw.name,
+            "manufacturer": hw.manufacturer,
+            "ownership": "owned",
+            "metadata": hw.to_metadata(),
+        }
+        if hw.model_number:
+            payload["model_number"] = hw.model_number
+        if hw.year is not None:
+            payload["year"] = hw.year
+        if hw.serial_number:
+            payload["serial_number"] = hw.serial_number
+        hardware_id = self._find_hardware_catalog_id(hw.name, hw.manufacturer)
+        if hardware_id:
+            payload["hardware_id"] = hardware_id
+
+        created = self._http().request_json(
+            "POST",
+            f"/api/v1/gamers/{encoded_gamer}/collection/consoles",
+            token=token,
+            json_body=payload,
+        )
+        result = {
+            "status": "created",
+            "entry_id": str(created.get("id") or "") if isinstance(created, dict) else "",
+            "name": str(created.get("name") or hw.name) if isinstance(created, dict) else hw.name,
+            "model_number": hw.model_number,
+            "has_serial": bool(hw.serial_number),
+            "serial_masked": mask_serial(hw.serial_number),
+        }
+        self._console_sync_cache[cache_key] = dict(result)
+        return result
