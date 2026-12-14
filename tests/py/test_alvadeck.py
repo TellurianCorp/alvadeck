@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -130,8 +131,10 @@ class _MockAlvanistaServer:
             return 204, None
         if method == "POST" and path == "/api/v1/gamers/gamer_1/history/upsert":
             return 200, {"status": "ok"}
+        if method == "POST" and path == "/api/v1/gamers/gamer_1/platforms/sync":
+            return 202, {"job_id": "job_steam_1", "status": "queued"}
         if method == "POST" and path == "/api/v1/gamers/gamer_1/achievements/sync-steam":
-            return 200, {"synced": True}
+            return 403, {"error": "worker_only"}
         if method == "POST" and path == "/api/v1/comments":
             return 201, {"id": "cmt_1"}
         if method == "POST" and path == "/api/v1/posts/p_1/repost":
@@ -810,7 +813,7 @@ class TestAlvaDeckBackend(unittest.TestCase):
                 self.assertEqual(hist_initial["platform_id"], 141)
                 self.assertEqual(hist_initial["platform_name"], "PC (Microsoft Windows)")
                 self.assertTrue(
-                    any(r.method == "POST" and r.path.endswith("/achievements/sync-steam") for r in srv.requests)
+                    any(r.method == "POST" and r.path.endswith("/platforms/sync") for r in srv.requests)
                 )
 
                 # Social comment, repost, and update checker
@@ -1077,6 +1080,116 @@ class ConsoleCollectionRegistrationTests(unittest.TestCase):
                 ]
                 self.assertEqual(len(put_playtimes), 1)
                 self.assertEqual(put_playtimes[0]["playtime_min"], 22)
+        finally:
+            srv.close()
+
+    def test_background_screenshot_watcher_and_live_achievement_sync(self) -> None:
+        srv = _MockAlvanistaServer()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                shots_dir = root / "userdata" / "88486656" / "760" / "remote" / "1145360" / "screenshots"
+                shots_dir.mkdir(parents=True)
+
+                # Historical screenshot from yesterday must NEVER be auto-uploaded
+                old_shot = shots_dir / "20261201120000_1.jpg"
+                old_shot.write_bytes(b"\xff\xd8\xff\xe0old_historical")
+                old_mtime = 1_700_000_000.0
+                os.utime(old_shot, (old_mtime, old_mtime))
+
+                # Local Steam stats file (simulates ~/.local/share/Steam/appcache/stats)
+                stats_dir = root / "steam_root" / "appcache" / "stats"
+                stats_dir.mkdir(parents=True)
+                stats_bin = stats_dir / "UserGameStats_88486656_1145360.bin"
+                stats_bin.write_bytes(b"initial-stats-v1")
+
+                settings = SettingsStore(tmp)
+                settings.update(
+                    {
+                        "auto_checkin": True,
+                        "auto_checkin_delay_min": 2,
+                        "auto_upload_screenshots": True,
+                        "auto_sync_achievements": True,
+                        "steam_userdata_dir": str(root / "userdata"),
+                    }
+                )
+                tokens = TokenStore(tmp)
+                tokens.save("tok_test_abc")
+                client = AlvanistaClient(settings, tokens, api_base_url=srv.base_url)
+
+                from alvadeck.steam import snapshot_user_game_stats
+
+                now = [1000.0]
+                wall = [1_797_240_000.0]
+                proc_state: list[str | None] = ["1145360"]
+                monitor = GameSessionMonitor(
+                    client,
+                    proc_detector=lambda: proc_state[0],
+                    clock=lambda: now[0],
+                    wall_clock=lambda: wall[0],
+                    stats_snapshotter=lambda aid: snapshot_user_game_stats(aid, steam_roots=[root / "steam_root"]),
+                )
+
+                # t=0s: session starts; historical screenshot is snapshotted & ignored
+                monitor.tick()
+                gamelog_uploads = [r for r in srv.requests if r.method == "POST" and r.path.endswith("/gamelog/games/game_hades/items")]
+                self.assertEqual(len(gamelog_uploads), 0)
+
+                # t=60s (before 2m auto check-in): user captures screenshot #1 via STEAM+R1 (no JS hook!)
+                now[0] += 60.0
+                wall[0] += 60.0
+                shot1 = shots_dir / "20261214093800_1.jpg"
+                shot1.write_bytes(b"\xff\xd8\xff\xe0shot_one")
+                os.utime(shot1, (wall[0] - 5.0, wall[0] - 5.0))
+                monitor.tick()
+                # Held briefly until check-in posts at 2m so it groups cleanly into the check-in
+                gamelog_uploads = [r for r in srv.requests if r.method == "POST" and r.path.endswith("/gamelog/games/game_hades/items")]
+                self.assertEqual(len(gamelog_uploads), 0)
+
+                # t=125s: auto check-in fires AND shot #1 immediately auto-uploads and groups into check-in!
+                now[0] += 65.0
+                wall[0] += 65.0
+                monitor.tick()
+                gamelog_uploads = [r for r in srv.requests if r.method == "POST" and r.path.endswith("/gamelog/games/game_hades/items")]
+                self.assertEqual(len(gamelog_uploads), 1)
+                checkin_puts = [r for r in srv.requests if r.method == "PUT" and r.path == "/api/v1/checkins/100" and b"shot" in r.body]
+                self.assertEqual(len(checkin_puts), 1)
+
+                # t=150s: user captures screenshot #2 mid-session -> auto-uploads on next tick (no JS hook!)
+                now[0] += 25.0
+                wall[0] += 25.0
+                shot2 = shots_dir / "20261214094000_1.jpg"
+                shot2.write_bytes(b"\xff\xd8\xff\xe0shot_two")
+                os.utime(shot2, (wall[0] - 3.0, wall[0] - 3.0))
+                monitor.tick()
+                gamelog_uploads = [r for r in srv.requests if r.method == "POST" and r.path.endswith("/gamelog/games/game_hades/items")]
+                self.assertEqual(len(gamelog_uploads), 2)
+
+                # Next tick does NOT duplicate already uploaded screenshots
+                now[0] += 15.0
+                wall[0] += 15.0
+                monitor.tick()
+                gamelog_uploads = [r for r in srv.requests if r.method == "POST" and r.path.endswith("/gamelog/games/game_hades/items")]
+                self.assertEqual(len(gamelog_uploads), 2)
+
+                # t=180s: Steam unlocks achievement locally by updating UserGameStats_*.bin (no JS hook!)
+                now[0] += 15.0
+                wall[0] += 15.0
+                stats_bin.write_bytes(b"unlocked-first-blood-v2")
+                monitor.tick()
+                self.assertEqual(monitor.status()["achievements_unlocked"], 1)
+                # Not synced immediately (30s settle delay for Steam Web API)
+                sync_calls = [r for r in srv.requests if r.method == "POST" and r.path.endswith("/platforms/sync")]
+                self.assertEqual(len(sync_calls), 0)
+
+                # t=215s (+35s later, STILL PLAYING): live achievement sync fires automatically!
+                now[0] += 35.0
+                wall[0] += 35.0
+                monitor.tick()
+                sync_calls = [r for r in srv.requests if r.method == "POST" and r.path.endswith("/platforms/sync")]
+                self.assertEqual(len(sync_calls), 1)
+                toasts = monitor.drain_toasts()
+                self.assertTrue(any(t["kind"] == "achievements_synced" for t in toasts))
         finally:
             srv.close()
 

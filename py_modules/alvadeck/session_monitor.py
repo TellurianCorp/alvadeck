@@ -14,9 +14,20 @@ from typing import Any, Callable
 
 from .client import AlvanistaClient
 from .http_client import AlvaApiError
-from .steam import detect_running_steam_appid, discover_installed_games, scan_local_screenshots
+from .steam import (
+    LocalScreenshot,
+    detect_running_steam_appid,
+    discover_installed_games,
+    scan_local_screenshots,
+    snapshot_user_game_stats,
+)
 
 LogFn = Callable[[str, str], None]
+
+ACHIEVEMENT_SYNC_SETTLE_SEC = 30.0
+ACHIEVEMENT_SYNC_COOLDOWN_SEC = 610.0
+SCREENSHOT_WRITE_SETTLE_SEC = 1.5
+MAX_SCREENSHOT_UPLOAD_RETRIES = 3
 
 
 def _noop_log(_level: str, _msg: str) -> None:
@@ -33,11 +44,15 @@ class GameSessionMonitor:
         log: LogFn = _noop_log,
         proc_detector: Callable[[], str | None] = detect_running_steam_appid,
         clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
+        stats_snapshotter: Callable[[str], dict[str, tuple[int, int, str]]] = snapshot_user_game_stats,
     ) -> None:
         self.client = client
         self._log = log
         self._proc_detector = proc_detector
         self._clock = clock
+        self._wall_clock = wall_clock
+        self._stats_snapshotter = stats_snapshotter
         self._lock = threading.Lock()
 
         # Latest report from SteamUI / SteamClient frontend
@@ -49,6 +64,7 @@ class GameSessionMonitor:
         self._active_appid: str = ""
         self._active_name: str = ""
         self._started_at: float = 0.0
+        self._session_wall_started_at: float = 0.0
         self._resolved_game: dict[str, Any] | None = None
         self._presence_sent: bool = False
         self._history_sent: bool = False
@@ -59,11 +75,18 @@ class GameSessionMonitor:
         self._checkin_last_playtime_min: int = 0
         self._last_playtime_update_at: float = 0.0
         self._achievements_unlocked: int = 0
+        self._stats_snapshot: dict[str, tuple[int, int, str]] = {}
+        self._achievement_sync_pending: bool = False
+        self._achievement_pending_since: float = 0.0
+        self._next_achievement_sync_at: float = 0.0
+        self._synced_achievements_this_session: bool = False
         self._last_resolve_attempt_at: float = 0.0
         self._last_checkin_attempt_at: float = 0.0
         self._missing_ticks: int = 0
         self._local_name_cache: dict[str, str] = {}
+        self._seen_screenshot_paths: set[str] = set()
         self._auto_uploaded_paths: set[str] = set()
+        self._screenshot_failures: dict[str, int] = {}
         self._pending_toasts: list[dict[str, str]] = []
 
     def _enqueue_toast(self, kind: str, title: str, body: str) -> None:
@@ -115,13 +138,227 @@ class GameSessionMonitor:
     def record_achievement_unlocked(self, steam_appid: str = "") -> dict[str, Any]:
         appid = str(steam_appid or "").strip()
         with self._lock:
+            now = self._clock()
             if not appid or not self._active_appid or appid == self._active_appid:
                 self._achievements_unlocked += 1
+                self._achievement_sync_pending = True
+                if self._achievement_pending_since == 0.0:
+                    self._achievement_pending_since = now
                 self._log(
                     "info",
                     f"Recorded Steam achievement unlock (session count={self._achievements_unlocked}, appid={appid or self._active_appid})",
                 )
             return {"count": self._achievements_unlocked}
+
+    def _safe_stats_snapshot(self, appid: str) -> dict[str, tuple[int, int, str]]:
+        try:
+            return self._stats_snapshotter(appid)
+        except Exception:
+            return {}
+
+    def _snapshot_existing_screenshots(self, appid: str) -> set[str]:
+        try:
+            cfg = self.client.settings.load()
+            shots = scan_local_screenshots(
+                steam_appid=appid,
+                limit=100,
+                userdata_override=str(cfg.get("steam_userdata_dir") or ""),
+            )
+            return {s.file_path for s in shots}
+        except Exception:
+            return set()
+
+    def _upload_screenshot_record(
+        self,
+        shot: LocalScreenshot,
+        *,
+        appid: str,
+        session_game: dict[str, Any] | None,
+        active_name: str,
+        cfg: dict[str, Any],
+    ) -> dict[str, Any]:
+        game_id = str((session_game or {}).get("game_id") or "")
+        game_title = str((session_game or {}).get("title") or shot.game_name or active_name)
+        if not game_id:
+            try:
+                resolved = self.client.resolve_steam_game(appid, game_title)
+            except Exception:
+                resolved = None
+            if resolved and resolved.get("game_id"):
+                game_id = str(resolved["game_id"])
+                game_title = str(resolved.get("title") or game_title)
+
+        target = str(cfg.get("default_screenshot_target") or "gamelog")
+        visibility = str(cfg.get("default_visibility") or "public")
+        share_by_default = bool(cfg.get("share_gamelog_by_default", True))
+
+        if target == "gamelog" and game_id:
+            res = self.client.upload_screenshot_to_gamelog(
+                game_id=game_id,
+                file_path=shot.file_path,
+                caption="",
+                visibility=visibility,
+                taken_at=shot.taken_at,
+                share_to_timeline=share_by_default and visibility != "private",
+            )
+            grouped = bool(res.get("checkin_updated"))
+            self._log(
+                "info",
+                f"Auto-uploaded screenshot to Gamelog (grouped_in_checkin={grouped}): {shot.filename}",
+            )
+            self._enqueue_toast(
+                "auto_screenshot",
+                "AlvaDeck",
+                f"{game_title} · screenshot -> {'Check-in + Gamelog' if grouped else 'Gamelog'}",
+            )
+            return {"uploaded": True, "mode": "gamelog", "checkin_updated": grouped, "filename": shot.filename}
+
+        res = self.client.upload_screenshots_to_checkin(
+            file_paths=[shot.file_path],
+            caption="",
+            visibility=visibility,
+            game_id=game_id,
+            game_title=game_title,
+            is_spoiler=False,
+            group_into_checkin=True,
+        )
+        mode = str(res.get("mode") or "timeline_post")
+        self._log("info", f"Auto-uploaded screenshot ({mode}): {shot.filename}")
+        self._enqueue_toast(
+            "auto_screenshot",
+            "AlvaDeck",
+            f"{game_title} · screenshot -> Check-in",
+        )
+        return {"uploaded": True, "mode": mode, "filename": shot.filename}
+
+    def _scan_and_upload_new_screenshots_unlocked(
+        self,
+        cfg: dict[str, Any],
+        now: float,
+        *,
+        finalizing: bool = False,
+    ) -> int:
+        """Background Python watcher that detects and uploads new STEAM+R1 screenshots."""
+        if not cfg.get("auto_upload_screenshots", False):
+            return 0
+        appid = self._active_appid
+        if not appid:
+            return 0
+
+        # When auto check-in is enabled and hasn't fired yet during an active session,
+        # hold timeline-shared screenshots briefly until the check-in posts at delay_min
+        # so early screenshots group inside the check-in instead of creating stray posts.
+        auto_checkin = bool(cfg.get("auto_checkin", False))
+        delay_min = max(1, min(60, int(cfg.get("auto_checkin_delay_min") or 5)))
+        target = str(cfg.get("default_screenshot_target") or "gamelog")
+        share_by_default = bool(cfg.get("share_gamelog_by_default", True))
+        elapsed_sec = max(0.0, now - self._started_at) if self._started_at > 0 else 0.0
+        if (
+            not finalizing
+            and auto_checkin
+            and not self._checkin_done
+            and elapsed_sec < delay_min * 60
+            and (target == "timeline" or share_by_default)
+        ):
+            return 0
+
+        userdata_override = str(cfg.get("steam_userdata_dir") or "")
+        try:
+            shots = scan_local_screenshots(
+                steam_appid=appid,
+                limit=20,
+                userdata_override=userdata_override,
+            )
+        except Exception as exc:
+            self._log("warning", f"Background screenshot scan failed: {exc}")
+            return 0
+
+        wall_now = self._wall_clock()
+        candidates: list[LocalScreenshot] = []
+        for shot in shots:
+            if shot.file_path in self._seen_screenshot_paths or shot.file_path in self._auto_uploaded_paths:
+                continue
+            if self._screenshot_failures.get(shot.file_path, 0) >= MAX_SCREENSHOT_UPLOAD_RETRIES:
+                continue
+            if shot.size_bytes <= 0:
+                continue
+            if self._session_wall_started_at > 0 and shot.mtime < (self._session_wall_started_at - 10.0):
+                self._seen_screenshot_paths.add(shot.file_path)
+                continue
+            # Wait briefly so Steam finishes flushing the JPEG before we read it
+            if not finalizing and (wall_now - shot.mtime) < SCREENSHOT_WRITE_SETTLE_SEC:
+                continue
+            candidates.append(shot)
+
+        if not candidates:
+            return 0
+
+        # Upload oldest-first so timeline/check-in ordering matches capture order
+        candidates.sort(key=lambda s: s.mtime)
+        uploaded_count = 0
+        session_game = dict(self._resolved_game) if self._resolved_game else None
+        for shot in candidates:
+            self._auto_uploaded_paths.add(shot.file_path)
+            try:
+                self._upload_screenshot_record(
+                    shot,
+                    appid=appid,
+                    session_game=session_game,
+                    active_name=self._active_name,
+                    cfg=cfg,
+                )
+                self._seen_screenshot_paths.add(shot.file_path)
+                self._screenshot_failures.pop(shot.file_path, None)
+                uploaded_count += 1
+            except Exception as exc:
+                self._auto_uploaded_paths.discard(shot.file_path)
+                fails = self._screenshot_failures.get(shot.file_path, 0) + 1
+                self._screenshot_failures[shot.file_path] = fails
+                self._log(
+                    "warning",
+                    f"Auto-upload screenshot failed ({fails}/{MAX_SCREENSHOT_UPLOAD_RETRIES}) for {shot.filename}: {exc}",
+                )
+        return uploaded_count
+
+    def _trigger_achievement_sync_unlocked(
+        self,
+        now: float,
+        game_title: str,
+        *,
+        reason: str,
+    ) -> bool:
+        try:
+            res = self.client.sync_steam_achievements()
+        except Exception as exc:
+            self._log("warning", f"Failed to sync Steam achievements ({reason}): {exc}")
+            # Back off 60s before retrying transient errors
+            self._next_achievement_sync_at = max(self._next_achievement_sync_at, now + 60.0)
+            return False
+
+        if isinstance(res, dict) and res.get("cooldown"):
+            retry_after = max(10, int(res.get("retry_after_seconds") or 600))
+            self._next_achievement_sync_at = now + retry_after + 5.0
+            self._log(
+                "info",
+                f"Steam achievement sync in cooldown ({retry_after}s remaining); will retry automatically",
+            )
+            return False
+
+        self._achievement_sync_pending = False
+        self._achievement_pending_since = 0.0
+        self._synced_achievements_this_session = True
+        self._next_achievement_sync_at = now + ACHIEVEMENT_SYNC_COOLDOWN_SEC
+        self._log(
+            "info",
+            f"Synced Steam achievements ({reason}, unlocks={self._achievements_unlocked}) for {game_title!r}",
+        )
+        if self._achievements_unlocked > 0:
+            self._enqueue_toast(
+                "achievements_synced",
+                "AlvaDeck",
+                f"{game_title} · +{self._achievements_unlocked} achievement(s) synced",
+            )
+        return True
 
     def handle_new_screenshot(self, steam_appid: str = "") -> dict[str, Any]:
         """Auto-upload the newest local screenshot when auto_upload_screenshots is enabled."""
@@ -166,62 +403,17 @@ class GameSessionMonitor:
         with self._lock:
             self._auto_uploaded_paths.add(newest.file_path)
 
-        game_id = str((session_game or {}).get("game_id") or "")
-        game_title = str((session_game or {}).get("title") or newest.game_name or active_name)
-        if not game_id:
-            try:
-                resolved = self.client.resolve_steam_game(appid, game_title)
-            except Exception:
-                resolved = None
-            if resolved and resolved.get("game_id"):
-                game_id = str(resolved["game_id"])
-                game_title = str(resolved.get("title") or game_title)
-
-        target = str(cfg.get("default_screenshot_target") or "gamelog")
-        visibility = str(cfg.get("default_visibility") or "public")
-        share_by_default = bool(cfg.get("share_gamelog_by_default", True))
-
         try:
-            if target == "gamelog" and game_id:
-                res = self.client.upload_screenshot_to_gamelog(
-                    game_id=game_id,
-                    file_path=newest.file_path,
-                    caption="",
-                    visibility=visibility,
-                    taken_at=newest.taken_at,
-                    share_to_timeline=share_by_default and visibility != "private",
-                )
-                grouped = bool(res.get("checkin_updated"))
-                self._log(
-                    "info",
-                    f"Auto-uploaded screenshot to Gamelog (grouped_in_checkin={grouped}): {newest.filename}",
-                )
-                with self._lock:
-                    self._enqueue_toast(
-                        "auto_screenshot",
-                        "AlvaDeck",
-                        f"{game_title} · screenshot -> {'Check-in + Gamelog' if grouped else 'Gamelog'}",
-                    )
-                return {"uploaded": True, "mode": "gamelog", "checkin_updated": grouped, "filename": newest.filename}
-
-            res = self.client.upload_screenshots_to_checkin(
-                file_paths=[newest.file_path],
-                caption="",
-                visibility=visibility,
-                game_id=game_id,
-                game_title=game_title,
-                is_spoiler=False,
-                group_into_checkin=True,
-            )
-            mode = str(res.get("mode") or "timeline_post")
-            self._log("info", f"Auto-uploaded screenshot ({mode}): {newest.filename}")
             with self._lock:
-                self._enqueue_toast(
-                    "auto_screenshot",
-                    "AlvaDeck",
-                    f"{game_title} · screenshot -> Check-in",
+                res = self._upload_screenshot_record(
+                    newest,
+                    appid=appid,
+                    session_game=session_game,
+                    active_name=active_name,
+                    cfg=cfg,
                 )
-            return {"uploaded": True, "mode": mode, "filename": newest.filename}
+                self._seen_screenshot_paths.add(newest.file_path)
+            return res
         except Exception as exc:
             self._log("warning", f"Auto-upload screenshot failed for {newest.filename}: {exc}")
             with self._lock:
@@ -243,6 +435,7 @@ class GameSessionMonitor:
         self._active_appid = ""
         self._active_name = ""
         self._started_at = 0.0
+        self._session_wall_started_at = 0.0
         self._resolved_game = None
         self._presence_sent = False
         self._history_sent = False
@@ -253,9 +446,15 @@ class GameSessionMonitor:
         self._checkin_last_playtime_min = 0
         self._last_playtime_update_at = 0.0
         self._achievements_unlocked = 0
+        self._stats_snapshot = {}
+        self._achievement_sync_pending = False
+        self._achievement_pending_since = 0.0
+        self._synced_achievements_this_session = False
         self._last_resolve_attempt_at = 0.0
         self._last_checkin_attempt_at = 0.0
         self._missing_ticks = 0
+        self._seen_screenshot_paths = set()
+        self._screenshot_failures = {}
 
     def _finalize_ended_session(self, now: float) -> None:
         ended_appid = self._active_appid
@@ -267,7 +466,24 @@ class GameSessionMonitor:
         checkin_id = self._active_checkin_id
         base_min = self._checkin_base_playtime_min
         last_reported_min = self._checkin_last_playtime_min
+
+        authed = self.client.is_authenticated()
+        cfg = self.client.settings.load() if authed else {}
+
+        # Check for any last-second screenshot or achievement unlock before resetting session
+        if authed and ended_appid:
+            self._scan_and_upload_new_screenshots_unlocked(cfg, now, finalizing=True)
+            if cfg.get("auto_sync_achievements", True):
+                latest_stats = self._safe_stats_snapshot(ended_appid)
+                if latest_stats and latest_stats != self._stats_snapshot:
+                    self._stats_snapshot = latest_stats
+                    self._achievements_unlocked += 1
+                    self._achievement_sync_pending = True
+
         achievements_count = self._achievements_unlocked
+        ach_pending = self._achievement_sync_pending
+        synced_ach_already = self._synced_achievements_this_session
+        next_ach_sync_at = self._next_achievement_sync_at
 
         self._log(
             "info",
@@ -275,10 +491,8 @@ class GameSessionMonitor:
         )
         self._reset_session()
 
-        if not self.client.is_authenticated():
+        if not authed:
             return
-
-        cfg = self.client.settings.load()
 
         # 1. Clear live presence
         if cfg.get("auto_presence", True):
@@ -319,18 +533,17 @@ class GameSessionMonitor:
             except Exception as exc:
                 self._log("warning", f"Failed to add session playtime to history: {exc}")
 
-        # 4. Sync Steam achievements if any unlocked during this session
-        if achievements_count > 0 and cfg.get("auto_sync_achievements", True):
-            try:
-                self.client.sync_steam_achievements()
-                self._log("info", f"Synced Steam achievements after {achievements_count} unlock(s)")
-                self._enqueue_toast(
-                    "achievements_synced",
-                    "AlvaDeck",
-                    f"{ended_title} · +{achievements_count} achievement(s) synced",
-                )
-            except Exception as exc:
-                self._log("warning", f"Failed to sync Steam achievements on exit: {exc}")
+        # 4. Sync Steam achievements on exit if any pending unlock remains OR if a >=2m
+        # session never synced yet (covers games that don't update local stats files).
+        should_sync_exit = (
+            cfg.get("auto_sync_achievements", True)
+            and now >= next_ach_sync_at
+            and (ach_pending or (session_min >= 2 and not synced_ach_already))
+        )
+        if should_sync_exit:
+            self._achievements_unlocked = achievements_count
+            self._trigger_achievement_sync_unlocked(now, ended_title, reason="session_exit")
+            self._achievements_unlocked = 0
 
     def tick(self) -> dict[str, Any]:
         with self._lock:
@@ -369,6 +582,9 @@ class GameSessionMonitor:
                 self._active_appid = detected_appid
                 self._active_name = detected_name or f"Steam App {detected_appid}"
                 self._started_at = now
+                self._session_wall_started_at = self._wall_clock()
+                self._seen_screenshot_paths = self._snapshot_existing_screenshots(detected_appid)
+                self._stats_snapshot = self._safe_stats_snapshot(detected_appid)
                 self._log(
                     "info",
                     f"Game session started: appid={self._active_appid} name={self._active_name!r}",
@@ -534,6 +750,33 @@ class GameSessionMonitor:
                     )
                 except Exception as exc:
                     self._log("warning", f"Periodic check-in playtime update failed: {exc}")
+
+            # 4. Background screenshot auto-upload watcher (detects STEAM+R1 files on disk
+            # even when SteamClient JS screenshot hooks do not fire in fullscreen Gaming Mode).
+            self._scan_and_upload_new_screenshots_unlocked(cfg, now, finalizing=False)
+
+            # 5. Real-time achievement unlock detection & live sync during gameplay.
+            # Watches local Steam UserGameStats_*_<appid>.bin alongside JS unlock hooks,
+            # waits 30s for Steam Web API propagation, and respects the 10m sync cooldown.
+            if cfg.get("auto_sync_achievements", True):
+                current_stats = self._safe_stats_snapshot(self._active_appid)
+                if current_stats and current_stats != self._stats_snapshot:
+                    self._stats_snapshot = current_stats
+                    self._achievements_unlocked += 1
+                    self._achievement_sync_pending = True
+                    if self._achievement_pending_since == 0.0:
+                        self._achievement_pending_since = now
+                    self._log(
+                        "info",
+                        f"Detected local Steam stats/achievement update for appid={self._active_appid} (session count={self._achievements_unlocked})",
+                    )
+
+                if (
+                    self._achievement_sync_pending
+                    and (now - self._achievement_pending_since) >= ACHIEVEMENT_SYNC_SETTLE_SEC
+                    and now >= self._next_achievement_sync_at
+                ):
+                    self._trigger_achievement_sync_unlocked(now, game_title, reason="live_unlock")
 
             return self._status_unlocked(now)
 

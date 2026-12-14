@@ -567,28 +567,50 @@ class AlvanistaClient:
             token=token,
             json_body={"platform": "steam"},
         )
-        try:
-            results["achievements_sync"] = http.request_json(
-                "POST",
-                f"/api/v1/gamers/{encoded}/achievements/sync-steam",
-                token=token,
-                json_body={},
-            )
-        except AlvaApiError as exc:
-            results["achievements_sync_error"] = {"code": exc.code, "message": exc.message}
         self._synced_steam_map = None
         return results
 
-    def sync_steam_achievements(self) -> Any:
+    def sync_steam_achievements(self) -> dict[str, Any]:
+        """Trigger Alvanista's Steam platform & achievements sync (user-scoped endpoint).
+
+        Calls POST /api/v1/gamers/:gamer_id/platforms/sync which queues GameKave's
+        Steam library + achievements fetch and triggers check-in trophy matching.
+        Handles server-side 10-minute cooldown (HTTP 429) cleanly so callers can
+        reschedule without treating it as a hard failure.
+        """
         token = self._require_token()
         gamer_id = self._require_gamer_id()
         encoded = urllib.parse.quote(gamer_id, safe="")
-        return self._http().request_json(
-            "POST",
-            f"/api/v1/gamers/{encoded}/achievements/sync-steam",
-            token=token,
-            json_body={},
-        )
+        try:
+            resp = self._http().request_json(
+                "POST",
+                f"/api/v1/gamers/{encoded}/platforms/sync",
+                token=token,
+                json_body={"platform": "steam"},
+            )
+            self._synced_steam_map = None
+            out: dict[str, Any] = {"synced": True, "cooldown": False}
+            if isinstance(resp, dict):
+                if resp.get("job_id"):
+                    out["job_id"] = resp["job_id"]
+                out["response"] = resp
+            return out
+        except AlvaApiError as exc:
+            if exc.status == 429:
+                retry_after = 600
+                if isinstance(exc.details, dict):
+                    raw_retry = exc.details.get("retry_after_seconds")
+                    try:
+                        if raw_retry is not None:
+                            retry_after = max(5, int(raw_retry))
+                    except (TypeError, ValueError):
+                        pass
+                return {
+                    "synced": False,
+                    "cooldown": True,
+                    "retry_after_seconds": retry_after,
+                }
+            raise
 
     # ── Hybrid Cloud Save Overview & RetroArch WebDAV Pairing ───────────
 

@@ -8,6 +8,7 @@ read validated Steam screenshot images.
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 import re
 from dataclasses import asdict, dataclass
@@ -441,3 +442,40 @@ def detect_running_steam_appid(proc_root: Path = Path("/proc")) -> str | None:
         if appid and appid != "0":
             return appid
     return None
+
+
+def snapshot_user_game_stats(
+    steam_appid: str,
+    steam_roots: list[Path] | None = None,
+) -> dict[str, tuple[int, int, str]]:
+    """Snapshot local Steam `UserGameStats_*_<appid>.bin` files for change detection.
+
+    SteamOS writes `appcache/stats/UserGameStats_<accountid>_<appid>.bin` immediately
+    when a Steam achievement unlocks locally. Tracking `(mtime_ns, size, sha256)`
+    lets the background Python monitor detect unlocks reliably even if Steam CEF
+    does not fire JS achievement notifications in fullscreen Gaming Mode.
+    """
+    clean_appid = str(steam_appid or "").strip()
+    if not clean_appid or not clean_appid.isdigit():
+        return {}
+    roots = list(steam_roots if steam_roots is not None else default_steam_roots())
+    snap: dict[str, tuple[int, int, str]] = {}
+    pattern = f"UserGameStats_*_{clean_appid}.bin"
+    for root in roots:
+        stats_dir = root / "appcache" / "stats"
+        if not stats_dir.is_dir():
+            continue
+        try:
+            matches = list(stats_dir.glob(pattern))
+        except OSError:
+            continue
+        for path in matches:
+            if not path.is_file():
+                continue
+            try:
+                st = path.stat()
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                snap[str(path.resolve())] = (int(st.st_mtime_ns), int(st.st_size), digest)
+            except OSError:
+                continue
+    return snap
