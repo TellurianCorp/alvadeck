@@ -14,7 +14,10 @@ from pathlib import Path
 from typing import Any
 
 API_BASE_URL = "https://api.alvanista.com"
-DEFAULT_PC_PLATFORM_ID = 6
+# GameKave's canonical `game_platforms.id` for "PC (Microsoft Windows)" is 141
+# (IGDB's PC platform ID is 6, which in GameKave maps to "Advanced Pico Beena").
+DEFAULT_PC_PLATFORM_ID = 141
+LEGACY_IGDB_PC_PLATFORM_ID = 6
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_presence": True,
@@ -80,6 +83,7 @@ class SettingsStore:
             return merged
         if not isinstance(raw, dict):
             return merged
+        migrated = False
         for key, default_val in DEFAULT_SETTINGS.items():
             if key not in raw:
                 continue
@@ -89,6 +93,17 @@ class SettingsStore:
             if key == "default_screenshot_target" and val not in VALID_TARGETS:
                 continue
             if key == "language" and val not in VALID_LANGUAGES:
+                continue
+            if key == "pc_platform_id":
+                try:
+                    pid = int(val)
+                except (TypeError, ValueError):
+                    continue
+                if pid == LEGACY_IGDB_PC_PLATFORM_ID or pid <= 0:
+                    merged[key] = DEFAULT_PC_PLATFORM_ID
+                    migrated = True
+                else:
+                    merged[key] = pid
                 continue
             if key in (
                 "auto_checkin",
@@ -109,6 +124,11 @@ class SettingsStore:
                 merged[key] = {str(k): str(v) for k, v in val.items() if k and v}
                 continue
             merged[key] = val
+        if migrated:
+            try:
+                _atomic_write_text(self.path, json.dumps(merged, indent=2, sort_keys=True))
+            except OSError:
+                pass
         return merged
 
     def update(self, patch: dict[str, Any]) -> dict[str, Any]:
@@ -127,6 +147,8 @@ class SettingsStore:
                     val = int(val)
                 except (TypeError, ValueError):
                     continue
+                if val == LEGACY_IGDB_PC_PLATFORM_ID or val <= 0:
+                    val = DEFAULT_PC_PLATFORM_ID
             if key in (
                 "auto_checkin",
                 "auto_upload_screenshots",

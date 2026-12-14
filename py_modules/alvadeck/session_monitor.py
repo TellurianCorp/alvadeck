@@ -55,7 +55,9 @@ class GameSessionMonitor:
         self._checkin_done: bool = False
         self._active_checkin_id: str | int | None = None
         self._checkin_created_this_session: bool = False
+        self._checkin_base_playtime_min: int = 0
         self._checkin_last_playtime_min: int = 0
+        self._last_playtime_update_at: float = 0.0
         self._achievements_unlocked: int = 0
         self._last_resolve_attempt_at: float = 0.0
         self._last_checkin_attempt_at: float = 0.0
@@ -103,6 +105,9 @@ class GameSessionMonitor:
                 self._checkin_done = False
                 self._active_checkin_id = None
                 self._checkin_created_this_session = False
+                self._checkin_base_playtime_min = 0
+                self._checkin_last_playtime_min = 0
+                self._last_playtime_update_at = 0.0
                 self._last_resolve_attempt_at = 0.0
                 self._last_checkin_attempt_at = 0.0
                 self._log("info", f"Cleared cached resolution for active appid={appid}")
@@ -244,7 +249,9 @@ class GameSessionMonitor:
         self._checkin_done = False
         self._active_checkin_id = None
         self._checkin_created_this_session = False
+        self._checkin_base_playtime_min = 0
         self._checkin_last_playtime_min = 0
+        self._last_playtime_update_at = 0.0
         self._achievements_unlocked = 0
         self._last_resolve_attempt_at = 0.0
         self._last_checkin_attempt_at = 0.0
@@ -258,7 +265,7 @@ class GameSessionMonitor:
         elapsed_sec = max(0.0, now - self._started_at) if self._started_at > 0 else 0.0
         session_min = int(elapsed_sec // 60)
         checkin_id = self._active_checkin_id
-        created_here = self._checkin_created_this_session
+        base_min = self._checkin_base_playtime_min
         last_reported_min = self._checkin_last_playtime_min
         achievements_count = self._achievements_unlocked
 
@@ -282,26 +289,33 @@ class GameSessionMonitor:
                 self._log("warning", f"Failed to clear live presence: {exc}")
 
         # 2. Update check-in playtime_min with the actual session duration
-        if checkin_id is not None and created_here and session_min > last_reported_min:
+        checkin_synced_ok = False
+        if checkin_id is not None and session_min > last_reported_min:
+            target_total = base_min + session_min
             try:
-                self.client.update_checkin_playtime(checkin_id, session_min)
-                self._log("info", f"Updated check-in {checkin_id} playtime to {session_min}m")
+                self.client.update_checkin_playtime(checkin_id, target_total)
+                checkin_synced_ok = True
+                self._log("info", f"Updated check-in {checkin_id} playtime to {target_total}m")
             except Exception as exc:
                 self._log("warning", f"Failed to update check-in playtime: {exc}")
 
-        # 3. Accumulate actual session playtime into play history (never touches ownership)
-        if cfg.get("auto_history_sync", True) and ended_game_id and session_min >= 1:
+        # 3. Accumulate unsynced session playtime into play history (never touches ownership).
+        # When check-in creation/updates already synced playtime server-side, only send
+        # remaining unsynced minutes (e.g. auto_checkin disabled, session ended before
+        # delay_min, or check-in update failed) so playtime is never double-counted.
+        unsynced_min = session_min if checkin_id is None else (0 if checkin_synced_ok else max(0, session_min - last_reported_min))
+        if cfg.get("auto_history_sync", True) and ended_game_id and unsynced_min >= 1:
             try:
                 self.client.upsert_history(
                     game_id=ended_game_id,
                     status="playing",
                     game_title=ended_title,
                     game_cover_url=ended_cover,
-                    playtime_minutes=session_min,
+                    playtime_minutes=unsynced_min,
                     playtime_mode="add",
                     source="checkin",
                 )
-                self._log("info", f"Added {session_min}m to play history for {ended_title!r}")
+                self._log("info", f"Added {unsynced_min}m to play history for {ended_title!r}")
             except Exception as exc:
                 self._log("warning", f"Failed to add session playtime to history: {exc}")
 
@@ -461,9 +475,15 @@ class GameSessionMonitor:
                         self._checkin_done = True
                         if res.get("created"):
                             checkin_obj = res.get("checkin") if isinstance(res.get("checkin"), dict) else {}
-                            self._active_checkin_id = checkin_obj.get("id")
+                            self._active_checkin_id = (
+                                res.get("checkin_id")
+                                or checkin_obj.get("checkin_id")
+                                or checkin_obj.get("id")
+                            )
                             self._checkin_created_this_session = True
+                            self._checkin_base_playtime_min = 0
                             self._checkin_last_playtime_min = elapsed_min
+                            self._last_playtime_update_at = now
                             self._log(
                                 "info",
                                 f"Auto check-in posted: {game_title!r} ({game_id}, id={self._active_checkin_id}, {elapsed_min}m)",
@@ -476,9 +496,15 @@ class GameSessionMonitor:
                         else:
                             self._active_checkin_id = res.get("checkin_id")
                             self._checkin_created_this_session = False
+                            try:
+                                self._checkin_base_playtime_min = max(0, int(res.get("playtime_min") or 0))
+                            except (TypeError, ValueError):
+                                self._checkin_base_playtime_min = 0
+                            self._checkin_last_playtime_min = 0
+                            self._last_playtime_update_at = now
                             self._log(
                                 "info",
-                                f"Auto check-in skipped ({res.get('reason')}): {game_title!r} ({game_id})",
+                                f"Auto check-in attached to recent check-in ({res.get('reason')}, id={self._active_checkin_id}, base={self._checkin_base_playtime_min}m): {game_title!r} ({game_id})",
                             )
                     except AlvaApiError as exc:
                         self._log(
@@ -487,6 +513,27 @@ class GameSessionMonitor:
                         )
                     except Exception as exc:
                         self._log("warning", f"Auto check-in unexpected error: {exc} — will retry")
+
+            # Periodic live check-in playtime heartbeat every 5 minutes while playing
+            # so long sessions stay accurate on the timeline and survive sleep/restarts.
+            elapsed_min_now = int(elapsed_sec // 60)
+            if (
+                self._checkin_done
+                and self._active_checkin_id is not None
+                and elapsed_min_now >= self._checkin_last_playtime_min + 5
+                and (now - self._last_playtime_update_at) >= 60.0
+            ):
+                self._last_playtime_update_at = now
+                target_total = self._checkin_base_playtime_min + elapsed_min_now
+                try:
+                    self.client.update_checkin_playtime(self._active_checkin_id, target_total)
+                    self._checkin_last_playtime_min = elapsed_min_now
+                    self._log(
+                        "info",
+                        f"Periodic check-in playtime update: id={self._active_checkin_id} -> {target_total}m",
+                    )
+                except Exception as exc:
+                    self._log("warning", f"Periodic check-in playtime update failed: {exc}")
 
             return self._status_unlocked(now)
 

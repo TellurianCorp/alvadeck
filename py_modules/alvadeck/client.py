@@ -28,7 +28,14 @@ from .cloud_saves import (
     is_retroarch_running,
     validate_retroarch_config_path,
 )
-from .config import API_BASE_URL, SaveDeviceStore, SettingsStore, TokenStore
+from .config import (
+    API_BASE_URL,
+    DEFAULT_PC_PLATFORM_ID,
+    LEGACY_IGDB_PC_PLATFORM_ID,
+    SaveDeviceStore,
+    SettingsStore,
+    TokenStore,
+)
 from .hardware import clean_serial, detect_deck_hardware, mask_serial
 from .http_client import AlvaApiError, HttpClient
 from .steam import validate_screenshot_path, validate_video_path
@@ -461,13 +468,23 @@ class AlvanistaClient:
 
     # ── History & Steam Sync ────────────────────────────────────────────
 
+    def _resolve_pc_platform_id(self, platform_id: int | None = None) -> int:
+        if platform_id is not None:
+            pid = int(platform_id)
+        else:
+            cfg = self.settings.load()
+            pid = int(cfg.get("pc_platform_id", DEFAULT_PC_PLATFORM_ID))
+        if pid == LEGACY_IGDB_PC_PLATFORM_ID or pid <= 0:
+            return DEFAULT_PC_PLATFORM_ID
+        return pid
+
     def upsert_history(
         self,
         *,
         game_id: str,
         status: str,
         platform_id: int | None = None,
-        platform_name: str = "PC (Steam Deck)",
+        platform_name: str = "PC (Microsoft Windows)",
         game_title: str = "",
         game_cover_url: str = "",
         playtime_minutes: int | None = None,
@@ -481,8 +498,7 @@ class AlvanistaClient:
 
         token = self._require_token()
         gamer_id = self._require_gamer_id()
-        cfg = self.settings.load()
-        pid = int(platform_id if platform_id is not None else cfg.get("pc_platform_id", 6))
+        pid = self._resolve_pc_platform_id(platform_id)
 
         payload: dict[str, Any] = {
             "game_id": game_id,
@@ -760,8 +776,7 @@ class AlvanistaClient:
                 message="status must be playing, played, finished, replaying, or dropped",
             )
         token = self._require_token()
-        cfg = self.settings.load()
-        pid = int(platform_id if platform_id is not None else cfg.get("pc_platform_id", 6))
+        pid = self._resolve_pc_platform_id(platform_id)
 
         body: dict[str, Any] = {
             "game_id": game_id,
@@ -797,10 +812,19 @@ class AlvanistaClient:
 
         recent = self._get_recent_checkin(clean_game_id, max_age_hours=dedup_hours)
         if recent is not None:
+            meta = recent.get("metadata") if isinstance(recent.get("metadata"), dict) else {}
+            existing_pm = recent.get("playtime_min")
+            if existing_pm is None:
+                existing_pm = meta.get("playtime_min")
+            try:
+                base_min = max(0, int(existing_pm or 0))
+            except (TypeError, ValueError):
+                base_min = 0
             return {
                 "created": False,
                 "reason": "recent_checkin_exists",
-                "checkin_id": recent.get("id"),
+                "checkin_id": recent.get("checkin_id") or recent.get("id"),
+                "playtime_min": base_min,
             }
 
         created = self.create_checkin(
@@ -812,7 +836,12 @@ class AlvanistaClient:
             game_title=game_title,
             game_cover_url=game_cover_url,
         )
-        return {"created": True, "checkin": created}
+        checkin_id = None
+        if isinstance(created, dict):
+            # POST /api/v1/checkins returns an enriched FeedPost whose numeric
+            # check-in ID lives in `checkin_id` (raw fallback returns `id`).
+            checkin_id = created.get("checkin_id") or created.get("id")
+        return {"created": True, "checkin_id": checkin_id, "checkin": created}
 
     def update_checkin_playtime(self, checkin_id: str | int, playtime_min: int) -> Any:
         token = self._require_token()
@@ -1022,8 +1051,7 @@ class AlvanistaClient:
             raise AlvaApiError(status=400, code="empty_title", message="Album title is required")
         token = self._require_token()
         gamer_id = self._require_gamer_id()
-        cfg = self.settings.load()
-        pid = int(platform_id if platform_id is not None else cfg.get("pc_platform_id", 6))
+        pid = self._resolve_pc_platform_id(platform_id)
         payload: dict[str, Any] = {
             "title": clean_title[:120],
             "platform_id": pid,
@@ -1055,8 +1083,7 @@ class AlvanistaClient:
             raise AlvaApiError(status=400, code="empty_body", message="Note text is required")
         token = self._require_token()
         gamer_id = self._require_gamer_id()
-        cfg = self.settings.load()
-        pid = int(platform_id if platform_id is not None else cfg.get("pc_platform_id", 6))
+        pid = self._resolve_pc_platform_id(platform_id)
         payload: dict[str, Any] = {
             "kind": "note",
             "body": clean_body,
@@ -1088,8 +1115,7 @@ class AlvanistaClient:
             raise AlvaApiError(status=400, code="invalid_visibility", message="Invalid visibility")
         token = self._require_token()
         gamer_id = self._require_gamer_id()
-        cfg = self.settings.load()
-        pid = int(platform_id if platform_id is not None else cfg.get("pc_platform_id", 6))
+        pid = self._resolve_pc_platform_id(platform_id)
         fields: dict[str, str] = {
             "kind": "audio",
             "visibility": visibility,
@@ -1129,8 +1155,7 @@ class AlvanistaClient:
         token = self._require_token()
         gamer_id = self._require_gamer_id()
         validated = validate_video_path(file_path, home_override=home_override)
-        cfg = self.settings.load()
-        pid = int(platform_id if platform_id is not None else cfg.get("pc_platform_id", 6))
+        pid = self._resolve_pc_platform_id(platform_id)
 
         ext = validated.suffix.lower()
         content_type = "video/webm" if ext == ".webm" else ("video/quicktime" if ext == ".mov" else "video/mp4")
@@ -1221,7 +1246,7 @@ class AlvanistaClient:
             file_path,
             userdata_override=str(cfg.get("steam_userdata_dir") or ""),
         )
-        pid = int(platform_id if platform_id is not None else cfg.get("pc_platform_id", 6))
+        pid = self._resolve_pc_platform_id(platform_id)
 
         fields: dict[str, str] = {
             "kind": "screenshot",
@@ -1393,7 +1418,7 @@ class AlvanistaClient:
                     "image_url": image_urls[0],
                 }
 
-            pid = int(cfg.get("pc_platform_id", 6))
+            pid = self._resolve_pc_platform_id()
             create_body: dict[str, Any] = {
                 "game_id": game_id,
                 "platform": "Steam Deck",

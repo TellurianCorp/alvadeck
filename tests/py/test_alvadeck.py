@@ -197,22 +197,38 @@ class _MockAlvanistaServer:
             return 200, self.last_checkin
         if method == "POST" and path == "/api/v1/checkins":
             body_obj = json.loads(_body.decode("utf-8")) if _body else {}
+            now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
             self.last_checkin = {
-                "id": "chk_100",
+                "id": 100,
                 "game_id": body_obj.get("game_id", ""),
-                "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                "created_at": now_iso,
                 "metadata": {
                     "comment": body_obj.get("comment", ""),
                     "spoiler": bool(body_obj.get("spoiler", False)),
+                    "playtime_min": int(body_obj.get("playtime_min") or 0),
+                    "platform": body_obj.get("platform", ""),
+                    "platform_id": body_obj.get("platform_id"),
                 },
             }
-            return 201, self.last_checkin
-        if method == "PUT" and path == "/api/v1/checkins/chk_100":
+            # Mirrors Alvanista's real POST /api/v1/checkins response: an enriched
+            # FeedPost carrying `checkin_id` (not `id`).
+            return 201, {
+                "post_id": "post_chk_100",
+                "checkin_id": 100,
+                "game_id": body_obj.get("game_id", ""),
+                "event_type": "checkin",
+                "created_at": now_iso,
+            }
+        if method == "PUT" and path == "/api/v1/checkins/100":
             body_obj = json.loads(_body.decode("utf-8")) if _body else {}
             if self.last_checkin is not None:
-                self.last_checkin["metadata"]["comment"] = body_obj.get("comment", "")
-                self.last_checkin["metadata"]["spoiler"] = bool(body_obj.get("spoiler", False))
-            return 200, self.last_checkin or {"id": "chk_100"}
+                if "comment" in body_obj:
+                    self.last_checkin["metadata"]["comment"] = body_obj.get("comment", "")
+                if "spoiler" in body_obj:
+                    self.last_checkin["metadata"]["spoiler"] = bool(body_obj.get("spoiler", False))
+                if "playtime_min" in body_obj:
+                    self.last_checkin["metadata"]["playtime_min"] = int(body_obj["playtime_min"])
+            return 200, self.last_checkin or {"id": 100}
         if method == "POST" and path == "/api/v1/timeline":
             return 201, {"post_id": "post_tl_1"}
         if method == "GET" and path.startswith("/api/v1/timeline"):
@@ -592,7 +608,7 @@ class TestAlvaDeckBackend(unittest.TestCase):
                     group_into_checkin=True,
                 )
                 self.assertEqual(appended["mode"], "checkin_updated")
-                put_req = [r for r in srv.requests if r.method == "PUT" and r.path == "/api/v1/checkins/chk_100"][-1]
+                put_req = [r for r in srv.requests if r.method == "PUT" and r.path == "/api/v1/checkins/100"][-1]
                 put_body = json.loads(put_req.body.decode("utf-8"))
                 self.assertIn("shot.webp", put_body["comment"])
                 self.assertIn("shot_2.webp", put_body["comment"])
@@ -610,7 +626,7 @@ class TestAlvaDeckBackend(unittest.TestCase):
                 )
                 self.assertTrue(gl_grouped["checkin_updated"])
                 self.assertIsNone(gl_grouped["shared_post"])
-                put_gl = [r for r in srv.requests if r.method == "PUT" and r.path == "/api/v1/checkins/chk_100"][-1]
+                put_gl = [r for r in srv.requests if r.method == "PUT" and r.path == "/api/v1/checkins/100"][-1]
                 put_gl_body = json.loads(put_gl.body.decode("utf-8"))
                 self.assertIn("From Gamelog", put_gl_body["comment"])
                 self.assertIn("shot_4.webp", put_gl_body["comment"])
@@ -726,6 +742,7 @@ class TestAlvaDeckBackend(unittest.TestCase):
                 chk_body = json.loads(checkins[0].body.decode("utf-8"))
                 self.assertEqual(chk_body["game_id"], "game_hades")
                 self.assertEqual(chk_body["platform"], "Steam Deck")
+                self.assertEqual(chk_body["platform_id"], 141)
                 self.assertEqual(chk_body["status"], "playing")
                 self.assertEqual(chk_body["playtime_min"], 2)
                 toasts = monitor.drain_toasts()
@@ -744,9 +761,20 @@ class TestAlvaDeckBackend(unittest.TestCase):
                 shot_res2 = monitor.handle_new_screenshot("1145360")
                 self.assertFalse(shot_res2["uploaded"])  # deduplicated
 
+                # Periodic heartbeat while still playing (t = 12 min -> updates check-in live!)
+                now[0] += 10 * 60.0  # total ~12 min
+                monitor.tick()
+                mid_puts = [
+                    json.loads(r.body.decode("utf-8"))
+                    for r in srv.requests
+                    if r.method == "PUT" and r.path == "/api/v1/checkins/100" and b"playtime_min" in r.body
+                ]
+                self.assertEqual(len(mid_puts), 1)
+                self.assertEqual(mid_puts[0]["playtime_min"], 12)
+
                 # Unlock an achievement and play for 25 total minutes before exiting
                 monitor.record_achievement_unlocked("1145360")
-                now[0] += 23 * 60.0  # total ~25 min
+                now[0] += 13 * 60.0  # total ~25 min
 
                 # Tick 4 & 5: game exits (/proc returns None for 2 ticks) -> updates playtime, syncs achievements, clears presence
                 proc_state[0] = None
@@ -762,10 +790,25 @@ class TestAlvaDeckBackend(unittest.TestCase):
                 put_playtimes = [
                     json.loads(r.body.decode("utf-8"))
                     for r in srv.requests
-                    if r.method == "PUT" and r.path == "/api/v1/checkins/chk_100" and b"playtime_min" in r.body
+                    if r.method == "PUT" and r.path == "/api/v1/checkins/100" and b"playtime_min" in r.body
                 ]
-                self.assertEqual(len(put_playtimes), 1)
-                self.assertGreaterEqual(put_playtimes[0]["playtime_min"], 25)
+                self.assertEqual(len(put_playtimes), 2)
+                self.assertGreaterEqual(put_playtimes[-1]["playtime_min"], 25)
+                # Ensure history/upsert did not double-add playtime when check-in already synced it
+                hist_adds = [
+                    json.loads(r.body.decode("utf-8"))
+                    for r in srv.requests
+                    if r.method == "POST" and r.path.endswith("/history/upsert") and b"playtime_mode" in r.body
+                ]
+                self.assertEqual(len(hist_adds), 0)
+                # Initial history upsert used canonical GameKave PC platform_id=141
+                hist_initial = [
+                    json.loads(r.body.decode("utf-8"))
+                    for r in srv.requests
+                    if r.method == "POST" and r.path.endswith("/history/upsert")
+                ][0]
+                self.assertEqual(hist_initial["platform_id"], 141)
+                self.assertEqual(hist_initial["platform_name"], "PC (Microsoft Windows)")
                 self.assertTrue(
                     any(r.method == "POST" and r.path.endswith("/achievements/sync-steam") for r in srv.requests)
                 )
@@ -970,6 +1013,70 @@ class ConsoleCollectionRegistrationTests(unittest.TestCase):
                 settings.update({"auto_register_console": False})
                 r5 = client.register_deck_console(serial_number="FXAA00001111", dmi_dir=dmi)
                 self.assertEqual(r5["status"], "disabled")
+        finally:
+            srv.close()
+
+    def test_legacy_pc_platform_id_migration_and_reattach_playtime(self) -> None:
+        srv = _MockAlvanistaServer()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                # 1. Legacy settings.json with IGDB PC id=6 (Advanced Pico Beena in GameKave)
+                # must auto-migrate to canonical GameKave PC (Microsoft Windows) id=141.
+                settings_file = Path(tmp) / "settings.json"
+                settings_file.write_text(
+                    json.dumps({"pc_platform_id": 6, "auto_checkin": True, "auto_checkin_delay_min": 2}),
+                    encoding="utf-8",
+                )
+                settings = SettingsStore(tmp)
+                loaded = settings.load()
+                self.assertEqual(loaded["pc_platform_id"], 141)
+                persisted = json.loads(settings_file.read_text(encoding="utf-8"))
+                self.assertEqual(persisted["pc_platform_id"], 141)
+
+                # Explicit update with legacy 6 is also normalized to 141
+                updated = settings.update({"pc_platform_id": 6})
+                self.assertEqual(updated["pc_platform_id"], 141)
+
+                # 2. Re-attaching to an existing recent check-in (<12h) with 10m baseline
+                # accumulates the new session duration on top of 10m!
+                srv.last_checkin = {
+                    "id": 100,
+                    "game_id": "game_hades",
+                    "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                    "metadata": {"comment": "", "spoiler": False, "playtime_min": 10, "platform_id": 141},
+                }
+                tokens = TokenStore(tmp)
+                tokens.save("tok_test_abc")
+                client = AlvanistaClient(settings, tokens, api_base_url=srv.base_url)
+
+                now = [5000.0]
+                proc_state: list[str | None] = ["1145360"]
+                monitor = GameSessionMonitor(
+                    client,
+                    proc_detector=lambda: proc_state[0],
+                    clock=lambda: now[0],
+                )
+                monitor.tick()  # t=0
+                now[0] += 125.0  # t=2m05s -> attaches to checkin 100 (base=10m)
+                st_attach = monitor.tick()
+                self.assertTrue(st_attach["checkin_done"])
+                self.assertEqual(len([r for r in srv.requests if r.method == "POST" and r.path == "/api/v1/checkins"]), 0)
+
+                # Play 12 total minutes and exit -> updates checkin 100 to 10 + 12 = 22m
+                now[0] += 10 * 60.0
+                proc_state[0] = None
+                now[0] += 15.0
+                monitor.tick()  # grace 1
+                now[0] += 15.0
+                monitor.tick()  # grace 2 -> finalize
+
+                put_playtimes = [
+                    json.loads(r.body.decode("utf-8"))
+                    for r in srv.requests
+                    if r.method == "PUT" and r.path == "/api/v1/checkins/100" and b"playtime_min" in r.body
+                ]
+                self.assertEqual(len(put_playtimes), 1)
+                self.assertEqual(put_playtimes[0]["playtime_min"], 22)
         finally:
             srv.close()
 
